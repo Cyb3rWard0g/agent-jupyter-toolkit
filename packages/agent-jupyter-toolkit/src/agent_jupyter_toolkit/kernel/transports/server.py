@@ -414,7 +414,8 @@ class ServerTransport(KernelTransport):
             )
 
             # Trigger pre-execution hooks for instrumentation/logging
-            kernel_hooks.trigger_before_execute_hooks(code)
+            if not silent:
+                kernel_hooks.trigger_before_execute_hooks(code)
 
             try:
                 await self._send_shell(req)
@@ -441,7 +442,8 @@ class ServerTransport(KernelTransport):
                     queue=request_queue,
                     timeout=timeout,
                 ):
-                    kernel_hooks.trigger_output_hooks(msg)
+                    if not silent:
+                        kernel_hooks.trigger_output_hooks(msg)
                     if state.apply(msg):
                         callbacks.publish()
 
@@ -454,7 +456,8 @@ class ServerTransport(KernelTransport):
                 await _finish_callbacks(res)
 
                 # Trigger post-execution hooks for instrumentation/cleanup
-                kernel_hooks.trigger_after_execute_hooks(res)
+                if not silent:
+                    kernel_hooks.trigger_after_execute_hooks(res)
 
                 logger.info(
                     "execute(%s) → status=%s, exec_count=%s, outputs=%d, stdout_len=%d",

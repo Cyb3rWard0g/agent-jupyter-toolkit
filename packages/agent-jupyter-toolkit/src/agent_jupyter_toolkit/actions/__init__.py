@@ -249,8 +249,12 @@ class NotebookActions:
     async def variable_get(self, name: str, notebook_path: str | None = None) -> dict[str, Any]:
         """Read a JSON-compatible variable value; DataFrames require separate analysis."""
         session = self.workspace.get(notebook_path)
-        value = await self._get_variable_value_fn(session.kernel, name)
-        return {"ok": value is not None, "name": name, "value": value}
+        if self._get_variable_value_fn is get_variable_value:
+            found, value = await self._variable_manager_cls(session.kernel).lookup(name)
+        else:
+            value = await self._get_variable_value_fn(session.kernel, name)
+            found = value is not None
+        return {"ok": found, "name": name, "value": value}
 
     async def variable_set(
         self, name: str, value: Any, notebook_path: str | None = None

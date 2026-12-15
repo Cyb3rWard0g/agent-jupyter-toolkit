@@ -33,9 +33,8 @@ class VariableOpsRegistry:
         Args:
             language: The programming language identifier (e.g., "python", "r")
             list_code: Code template to list all variables
-            get_code: Code template to get a variable (should contain {name} placeholder)
-            set_code: Code template to set a variable (should contain {name} and {value}
-                placeholders)
+            get_code: Code template reading the name from inputs
+            set_code: Code template reading the name and value from inputs
             list_detailed_code: Optional code template to list variables with metadata
         """
         ops = {
@@ -69,45 +68,36 @@ class VariableOpsRegistry:
 # Global registry instance with pre-registered Python operations
 VARIABLE_OPS = VariableOpsRegistry()
 
-# Register Python variable operations with improved templates
+_LIST = """
+import sys
+from types import ModuleType
+
+items = [
+    (name, value) for name, value in list(namespace.items())
+    if not name.startswith("_")
+    and name not in {"In", "Out", "get_ipython", "exit", "quit", "open"}
+    and not isinstance(value, ModuleType)
+    and not callable(value)
+]
+"""
+
 VARIABLE_OPS.register(
     "python",
-    list_code="""
-import json
-# Get user-defined variables (exclude built-ins and modules)
-user_vars = [name for name, obj in globals().items()
-             if not name.startswith('_')
-             and not callable(obj)
-             and not hasattr(obj, '__module__')]
-print(json.dumps(user_vars))
+    list_code=_LIST + "result = [name for name, _ in items]",
+    get_code="""
+name = inputs["name"]
+result = {"found": name in namespace, "value": namespace.get(name)}
 """,
-    get_code="import json; print(json.dumps(globals().get('{name}', None), default=str))",
-    set_code="import json; {name} = json.loads('''{value}''')",
-    list_detailed_code="""
-def _ajt_describe_variables(_ajt_namespace):
-    import json as _ajt_json
-    import sys as _ajt_sys
-
-    _ajt_vars = []
-    for _ajt_name, _ajt_obj in list(_ajt_namespace.items()):
-        if _ajt_name.startswith("_"):
-            continue
-        if callable(_ajt_obj) or hasattr(_ajt_obj, "__module__"):
-            continue
-        _ajt_type = type(_ajt_obj)
-        _ajt_vars.append(
-            {
-                "name": _ajt_name,
-                "type": [
-                    getattr(_ajt_type, "__module__", None),
-                    getattr(_ajt_type, "__qualname__", ""),
-                ],
-                "size": _ajt_sys.getsizeof(_ajt_obj),
-            }
-        )
-    return _ajt_json.dumps(_ajt_vars)
-
-print(_ajt_describe_variables(globals()))
-del _ajt_describe_variables
+    set_code="""
+namespace[inputs["name"]] = inputs["value"]
+result = True
+""",
+    list_detailed_code=_LIST
+    + """
+result = [
+    {"name": name, "type": [type(obj).__module__, type(obj).__qualname__],
+     "size": sys.getsizeof(obj)}
+    for name, obj in items
+]
 """,
 )

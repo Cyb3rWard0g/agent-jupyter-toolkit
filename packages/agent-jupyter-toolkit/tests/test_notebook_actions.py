@@ -137,6 +137,9 @@ async def test_real_kernel_reuses_state_and_preserves_cell_ids(tmp_path):
         cell = await actions.invoke("cell_read_by_id", {"cell_id": second["cell_id"]})
         assert cell["cell"]["source"] == "print(answer * 2)"
         assert (await actions.invoke("variable_get", {"name": "answer"}))["value"] == 21
+        await actions.variable_set("nothing", None)
+        assert (await actions.variable_get("nothing"))["ok"] is True
+        assert (await actions.variable_get("missing"))["ok"] is False
 
 
 @pytest.mark.asyncio

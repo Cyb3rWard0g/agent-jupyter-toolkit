@@ -6,12 +6,13 @@ These tools are *optional* and intended to speed up common workflows:
 
 Design goals:
 - keep server-side dependencies minimal (connections live in the notebook kernel)
-- avoid string-injection by transferring parameters via VariableManager
+- send hidden parameters as JSON through a private helper namespace
 """
 
 from __future__ import annotations
 
 import json
+import keyword
 import logging
 import os
 import uuid
@@ -19,8 +20,8 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from agent_jupyter_toolkit.kernel.variables import VariableManager
-from agent_jupyter_toolkit.utils import ensure_packages_with_report, execute_code, invoke_code_cell
+from agent_jupyter_toolkit.kernel.python_helper import run_python_helper
+from agent_jupyter_toolkit.utils import ensure_packages_with_report, invoke_code_cell
 from mcp_jupyter_notebook._mcp import Context, FastMCP
 
 log = logging.getLogger("mcp-jupyter.tools.postgresql")
@@ -58,6 +59,18 @@ def _ok_from_payload_or_result(payload: dict[str, Any] | None, status: str | Non
     return status == "ok"
 
 
+async def _run_postgres_helper(kernel, source: str, inputs: dict, *, timeout: float) -> dict:
+    """Expose only a bounded status report, keeping connection details out of outputs."""
+    try:
+        report = await run_python_helper(kernel, source, inputs=inputs, timeout=timeout)
+        if isinstance(report, dict):
+            return report
+    except Exception:
+        # Database and protocol errors may contain the connection string.
+        pass
+    return {"ok": False, "error": "PostgreSQL helper did not return a valid reply"}
+
+
 async def _ensure_kernel_postgres_connection(
     session,
     *,
@@ -76,18 +89,19 @@ async def _ensure_kernel_postgres_connection(
     It intentionally does **not** install packages. If psycopg isn't importable
     in the kernel, callers should guide users to run ``postgresql_connect``.
     """
-    vm = VariableManager(session.kernel)
-    await vm.set("_mcp_pg_connection_name", connection_name)
-    await vm.set("_mcp_pg_autocommit", bool(autocommit))
-    await vm.set("_mcp_pg_prefer_adt", bool(prefer_agent_data_toolkit))
+    inputs = {
+        "connection_name": connection_name,
+        "autocommit": bool(autocommit),
+        "prefer_adt": bool(prefer_agent_data_toolkit),
+    }
 
     code = """
 import json
 import os
 
-name = globals().get("_mcp_pg_connection_name", "pg_conn")
-autocommit = bool(globals().get("_mcp_pg_autocommit", True))
-prefer_adt = bool(globals().get("_mcp_pg_prefer_adt", True))
+name = inputs["connection_name"]
+autocommit = bool(inputs["autocommit"])
+prefer_adt = bool(inputs["prefer_adt"])
 
 payload = {
     "ok": False,
@@ -111,12 +125,12 @@ def _dsn_from_env() -> str | None:
     return None
 
 try:
-    existing = globals().get(name)
+    existing = namespace.get(name)
     if existing is not None:
         payload["ok"] = True
         payload["already_present"] = True
         payload["created"] = type(existing).__name__
-        print(json.dumps(payload, default=str))
+        result = json.loads(json.dumps(payload, default=str))
     else:
         dsn = _dsn_from_env()
         if not dsn:
@@ -159,21 +173,20 @@ try:
             obj = conn
             payload["created"] = "psycopg"
 
-        globals()[name] = obj
+        namespace[name] = obj
         payload["ok"] = True
-        print(json.dumps(payload, default=str))
+        result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-    res = await execute_code(session.kernel, code, timeout=timeout)
-    payload = _parse_last_line_json(res.stdout)
+    payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
     return {
-        "ok": _ok_from_payload_or_result(payload, res.status),
+        "ok": bool(payload.get("ok")),
         "parsed": payload,
-        "stdout": res.stdout,
-        "stderr": res.stderr,
+        "stdout": json.dumps(payload),
+        "stderr": "",
     }
 
 
@@ -229,6 +242,8 @@ def register_postgresql_tools(mcp: FastMCP) -> None:
 
         Otherwise, it stores a raw ``psycopg.Connection`` object.
         """
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info("Preparing PostgreSQL connection in kernel")
 
@@ -248,7 +263,7 @@ def register_postgresql_tools(mcp: FastMCP) -> None:
                     "package_report": rep,
                 }
 
-        # ── Step 1: Transfer connection parameters via VariableManager ─
+        # Prefer connection parameters in the kernel environment.
         # If DSN wasn't provided explicitly, optionally fall back to the
         # MCP server process environment. This is important in "server"
         # mode because the remote kernel won't inherit local env vars.
@@ -270,16 +285,17 @@ def register_postgresql_tools(mcp: FastMCP) -> None:
         }
         params = {k: v for k, v in params.items() if v is not None}
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_params", params)
-        await vm.set("_mcp_pg_autocommit", autocommit)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-        await vm.set("_mcp_pg_test_query", test_query)
+        inputs = {
+            "params": params,
+            "autocommit": autocommit,
+            "connection_name": connection_name,
+            "test_query": test_query,
+        }
 
         # ── Step 2: HIDDEN — create connection in the kernel ──────────
         # All the heavy lifting (DSN resolution, SSL, psycopg import,
         # PostgresClient wrapping, test query) happens here. The result
-        # is a JSON status line printed to stdout.
+        # travels back in the shell reply.
         hidden_code = """
 import json
 import os
@@ -335,10 +351,9 @@ def _redact_dsn(dsn: str) -> str:
 try:
     import psycopg
 except Exception as e:
-    print(json.dumps({"ok": False, "error": f"import psycopg failed: {type(e).__name__}: {e}"}))
-    raise
+    raise RuntimeError("psycopg import failed") from e
 
-_params = dict(globals().get("_mcp_pg_params", {}) or {})
+_params = dict(inputs["params"] or {})
 _explicit_dsn = _params.get("dsn")
 _require_ssl = bool(_params.get("require_ssl", False))
 _default_sslmode = str(_params.get("default_sslmode", "require"))
@@ -347,9 +362,9 @@ _prefer_adt = bool(_params.get("prefer_agent_data_toolkit", True))
 if "database" in _params and "dbname" not in _params:
     _params["dbname"] = _params.pop("database")
 
-_conn_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-_autocommit = bool(globals().get("_mcp_pg_autocommit", False))
-_test_query = globals().get("_mcp_pg_test_query", "SELECT 1")
+_conn_name = inputs["connection_name"]
+_autocommit = bool(inputs["autocommit"])
+_test_query = inputs["test_query"]
 
 
 def _dsn_from_env() -> str:
@@ -459,7 +474,9 @@ try:
         except Exception:
             pass
 
-    globals()[_conn_name] = obj
+    if obj is not _conn:
+        _conn.close()
+    namespace[_conn_name] = obj
 
     test_result = None
     if _test_query and created_type == "psycopg":
@@ -469,9 +486,9 @@ try:
                 row = cur.fetchone() if cur.description else None
                 test_result = row
         except Exception as e:
-            test_result = {"error": f"test_query failed: {type(e).__name__}: {e}"}
+            test_result = {"error": f"test_query failed: {type(e).__name__}"}
 
-    print(
+    result = json.loads(
         json.dumps(
             {
                 "ok": True,
@@ -485,18 +502,15 @@ try:
         )
     )
 except Exception as e:
-    print(json.dumps({"ok": False, "error": f"connect failed: {type(e).__name__}: {e}"}))
+    result = {"ok": False, "error": f"connect failed: {type(e).__name__}"}
 """.strip()
 
-        hidden_res = await execute_code(session.kernel, hidden_code, timeout=timeout)
-        hidden_payload = _parse_last_line_json(hidden_res.stdout)
+        hidden_payload = await _run_postgres_helper(
+            session.kernel, hidden_code, inputs, timeout=timeout
+        )
 
-        if not _ok_from_payload_or_result(hidden_payload, hidden_res.status):
-            error_msg = (
-                (hidden_payload or {}).get("error")
-                or hidden_res.stderr
-                or "Connection failed (unknown error)"
-            )
+        if not hidden_payload.get("ok"):
+            error_msg = (hidden_payload or {}).get("error") or "Connection failed (unknown error)"
             return {
                 "ok": False,
                 "connection_name": connection_name,
@@ -512,9 +526,8 @@ except Exception as e:
         dsn_info = (hidden_payload or {}).get("dsn", "")
 
         visible_code = (
-            f"# PostgreSQL connection\n"
-            f'print(f"{{type({connection_name}).__name__}} ready'
-            f' \u2014 {dsn_info}")'
+            "# PostgreSQL connection\n"
+            f"print(type(globals()[{connection_name!r}]).__name__, 'ready', {dsn_info!r})"
         )
 
         vis_res = await invoke_code_cell(session, visible_code, timeout=30.0)
@@ -554,6 +567,8 @@ except Exception as e:
         attempts to create it from kernel env vars (``PG_DSN`` / ``POSTGRES_DSN`` /
         ``DATABASE_URL``). This does **not** install packages.
         """
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info(f"Testing PostgreSQL connection variable: {connection_name}")
 
@@ -573,16 +588,14 @@ except Exception as e:
                     "ensure": ensured,
                 }
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-        await vm.set("_mcp_pg_test_query", test_query)
+        inputs = {"connection_name": connection_name, "test_query": test_query}
 
         code = """
 import json
 
-conn_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-sql = globals().get("_mcp_pg_test_query", "SELECT 1")
-obj = globals().get(conn_name)
+conn_name = inputs["connection_name"]
+sql = inputs["test_query"]
+obj = namespace.get(conn_name)
 
 payload = {"ok": False, "connection_name": conn_name, "result": None, "error": None}
 
@@ -604,21 +617,20 @@ try:
             payload["result"] = row
 
     payload["ok"] = True
-    print(json.dumps(payload, default=str))
+    result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-        res = await execute_code(session.kernel, code, timeout=timeout)
-        payload = _parse_last_line_json(res.stdout)
+        payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
         return {
-            "ok": _ok_from_payload_or_result(payload, res.status),
+            "ok": bool(payload.get("ok")),
             "connection_name": connection_name,
             "result": (payload or {}).get("result"),
             "error": (payload or {}).get("error"),
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": json.dumps(payload),
+            "stderr": "",
         }
 
     @mcp.tool(
@@ -664,6 +676,8 @@ except Exception as e:
           the visible cell calls its ``query_df`` method.
         - Otherwise falls back to ``pandas.read_sql_query`` with a DBAPI connection.
         """
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info("Executing PostgreSQL query into a DataFrame")
 
@@ -693,7 +707,7 @@ except Exception as e:
             }
 
         resolved_df_name = df_name or _unique_df_name("df")
-        if not resolved_df_name.isidentifier():
+        if not resolved_df_name.isidentifier() or keyword.iskeyword(resolved_df_name):
             return {
                 "ok": False,
                 "error": f"df_name must be a valid Python identifier: {resolved_df_name!r}",
@@ -749,9 +763,7 @@ except Exception as e:
         # This guarantees the metadata describes the *exact* DataFrame
         # the user sees and the agent can reference in later cells.
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_df_name", resolved_df_name)
-        await vm.set("_mcp_pg_preview_rows", int(preview_rows))
+        inputs = {"df_name": resolved_df_name, "preview_rows": int(preview_rows)}
 
         metadata_code = """
 import json
@@ -764,8 +776,8 @@ try:
 except Exception:
     _np = None
 
-df_name = globals().get("_mcp_pg_df_name")
-preview_rows = int(globals().get("_mcp_pg_preview_rows", 5) or 5)
+df_name = inputs["df_name"]
+preview_rows = int(inputs["preview_rows"] or 5)
 
 payload = {
     "ok": False,
@@ -796,31 +808,32 @@ def _json_default(obj):
     return str(obj)
 
 try:
-    if df_name not in globals():
+    if df_name not in namespace:
         raise RuntimeError(
             f"DataFrame '{df_name}' not found in kernel globals after query cell execution."
         )
 
-    df = globals()[df_name]
+    df = namespace[df_name]
     payload["schema"] = [(c, str(t)) for c, t in df.dtypes.items()]
     payload["row_count"] = int(df.shape[0])
     payload["col_count"] = int(df.shape[1])
     sample_json = df.head(preview_rows).to_json(orient="records", date_format="iso")
     payload["sample"] = json.loads(sample_json)
     payload["ok"] = True
-    print(json.dumps(payload, default=_json_default))
+    result = json.loads(json.dumps(payload, default=_json_default))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=_json_default))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=_json_default))
 """.strip()
 
-        meta_res = await execute_code(session.kernel, metadata_code, timeout=min(timeout, 30.0))
-        meta_payload = _parse_last_line_json(meta_res.stdout)
+        meta_payload = await _run_postgres_helper(
+            session.kernel, metadata_code, inputs, timeout=min(timeout, 30.0)
+        )
 
         # Even if metadata extraction failed, the query itself succeeded
         # and the DataFrame exists in the notebook.  Report partial success
         # so the agent knows the variable is usable.
-        meta_ok = _ok_from_payload_or_result(meta_payload, meta_res.status)
+        meta_ok = bool(meta_payload.get("ok"))
 
         return {
             "ok": True,
@@ -858,13 +871,16 @@ except Exception as e:
 
         Returns a list of rows with keys: ``table_schema``, ``table_name``, ``table_type``.
         """
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info("Listing PostgreSQL tables")
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-        await vm.set("_mcp_pg_schema_name", schema_name)
-        await vm.set("_mcp_pg_include_matviews", bool(include_matviews))
+        inputs = {
+            "connection_name": connection_name,
+            "schema_name": schema_name,
+            "include_matviews": bool(include_matviews),
+        }
 
         ensured = await _ensure_kernel_postgres_connection(
             session,
@@ -884,11 +900,11 @@ except Exception as e:
         code = """
 import json
 
-conn_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-schema = globals().get("_mcp_pg_schema_name")
-include_matviews = bool(globals().get("_mcp_pg_include_matviews", False))
+conn_name = inputs["connection_name"]
+schema = inputs["schema_name"]
+include_matviews = bool(inputs["include_matviews"])
 
-obj = globals().get(conn_name)
+obj = namespace.get(conn_name)
 payload = {"ok": False, "tables": [], "error": None}
 
 def _query_rows(sql: str, params: dict | None = None):
@@ -948,20 +964,19 @@ try:
 
     payload["ok"] = True
     payload["tables"] = rows
-    print(json.dumps(payload, default=str))
+    result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-        res = await execute_code(session.kernel, code, timeout=timeout)
-        payload = _parse_last_line_json(res.stdout)
+        payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
         return {
-            "ok": _ok_from_payload_or_result(payload, res.status),
+            "ok": bool(payload.get("ok")),
             "tables": (payload or {}).get("tables", []),
             "error": (payload or {}).get("error"),
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": json.dumps(payload),
+            "stderr": "",
         }
 
     @mcp.tool(
@@ -983,13 +998,12 @@ except Exception as e:
         timeout: float = 60.0,
     ) -> dict[str, Any]:
         """List column metadata for a given (schema, table)."""
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info("Listing PostgreSQL columns")
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-        await vm.set("_mcp_pg_schema_name", schema_name)
-        await vm.set("_mcp_pg_table", table)
+        inputs = {"connection_name": connection_name, "schema_name": schema_name, "table": table}
 
         ensured = await _ensure_kernel_postgres_connection(
             session,
@@ -1009,11 +1023,11 @@ except Exception as e:
         code = """
 import json
 
-conn_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-schema = globals().get("_mcp_pg_schema_name")
-table = globals().get("_mcp_pg_table")
+conn_name = inputs["connection_name"]
+schema = inputs["schema_name"]
+table = inputs["table"]
 
-obj = globals().get(conn_name)
+obj = namespace.get(conn_name)
 payload = {"ok": False, "columns": [], "error": None}
 
 def _query_rows(sql: str, params: dict | None = None):
@@ -1045,20 +1059,19 @@ try:
     rows = _query_rows(sql, {"schema": schema, "table": table})
     payload["ok"] = True
     payload["columns"] = rows
-    print(json.dumps(payload, default=str))
+    result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-        res = await execute_code(session.kernel, code, timeout=timeout)
-        payload = _parse_last_line_json(res.stdout)
+        payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
         return {
-            "ok": _ok_from_payload_or_result(payload, res.status),
+            "ok": bool(payload.get("ok")),
             "columns": (payload or {}).get("columns", []),
             "error": (payload or {}).get("error"),
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": json.dumps(payload),
+            "stderr": "",
         }
 
     @mcp.tool(
@@ -1079,12 +1092,12 @@ except Exception as e:
         timeout: float = 60.0,
     ) -> dict[str, Any]:
         """Return a compact schema→tables mapping."""
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info("Building PostgreSQL schema tree")
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-        await vm.set("_mcp_pg_limit_per_schema", limit_per_schema)
+        inputs = {"connection_name": connection_name, "limit_per_schema": limit_per_schema}
 
         ensured = await _ensure_kernel_postgres_connection(
             session,
@@ -1104,9 +1117,9 @@ except Exception as e:
         code = """
 import json
 
-conn_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-limit_per_schema = globals().get("_mcp_pg_limit_per_schema", 100)
-obj = globals().get(conn_name)
+conn_name = inputs["connection_name"]
+limit_per_schema = inputs["limit_per_schema"]
+obj = namespace.get(conn_name)
 
 payload = {"ok": False, "schemas": [], "error": None}
 
@@ -1169,20 +1182,19 @@ try:
 
     payload["ok"] = True
     payload["schemas"] = out
-    print(json.dumps(payload, default=str))
+    result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-        res = await execute_code(session.kernel, code, timeout=timeout)
-        payload = _parse_last_line_json(res.stdout)
+        payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
         return {
-            "ok": _ok_from_payload_or_result(payload, res.status),
+            "ok": bool(payload.get("ok")),
             "schemas": (payload or {}).get("schemas", []),
             "error": (payload or {}).get("error"),
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": json.dumps(payload),
+            "stderr": "",
         }
 
     @mcp.tool(
@@ -1206,6 +1218,8 @@ except Exception as e:
         Useful when Postgres was restarted and the existing connection/client
         is stale.
         """
+        if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
+            return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
         await ctx.info(f"Resetting PostgreSQL connection variable: {connection_name}")
 
@@ -1214,14 +1228,13 @@ except Exception as e:
             ["psycopg[binary]", "agent-data-toolkit[postgresql]"],
         )
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
+        inputs = {"connection_name": connection_name}
 
         code = """
 import json
 import os
 
-name = globals().get("_mcp_pg_connection_name", "pg_conn")
+name = inputs["connection_name"]
 payload = {"ok": False, "error": None, "connection_name": name, "created": None}
 
 def _dsn():
@@ -1232,7 +1245,7 @@ def _dsn():
     )
 
 try:
-    old = globals().pop(name, None)
+    old = namespace.pop(name, None)
     if old is not None and hasattr(old, "close"):
         try:
             old.close()
@@ -1260,23 +1273,22 @@ try:
         obj = psycopg.connect(dsn)
         payload["created"] = "psycopg"
 
-    globals()[name] = obj
+    namespace[name] = obj
     payload["ok"] = True
-    print(json.dumps(payload, default=str))
+    result = json.loads(json.dumps(payload, default=str))
 except Exception as e:
-    payload["error"] = f"{type(e).__name__}: {e}"
-    print(json.dumps(payload, default=str))
+    payload["error"] = f"PostgreSQL request failed ({type(e).__name__})"
+    result = json.loads(json.dumps(payload, default=str))
 """.strip()
 
-        res = await execute_code(session.kernel, code, timeout=timeout)
-        payload = _parse_last_line_json(res.stdout)
+        payload = await _run_postgres_helper(session.kernel, code, inputs, timeout=timeout)
         return {
-            "ok": _ok_from_payload_or_result(payload, res.status),
+            "ok": bool(payload.get("ok")),
             "connection_name": connection_name,
             "created": (payload or {}).get("created"),
             "error": (payload or {}).get("error"),
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": json.dumps(payload),
+            "stderr": "",
         }
 
     @mcp.tool(
@@ -1303,13 +1315,9 @@ except Exception as e:
         session = _get_session(ctx, notebook_path)
         await ctx.info(f"Closing PostgreSQL connection variable: {connection_name}")
 
-        vm = VariableManager(session.kernel)
-        await vm.set("_mcp_pg_connection_name", connection_name)
-
         code = """
 import json
-_name = globals().get("_mcp_pg_connection_name", "pg_conn")
-_conn = globals().get(_name)
+_conn = namespace.get(_name)
 
 if _conn is None:
     print(
@@ -1327,6 +1335,7 @@ else:
         # PostgresClient exposes close(); psycopg.Connection exposes close().
         if hasattr(_conn, "close"):
             _conn.close()
+        namespace.pop(_name, None)
         print(json.dumps({"ok": True, "closed": True, "connection_name": _name}))
     except Exception as e:
         print(
@@ -1335,13 +1344,13 @@ else:
                     "ok": False,
                     "closed": False,
                     "connection_name": _name,
-                    "error": f"{type(e).__name__}: {e}",
+                    "error": f"Close failed ({type(e).__name__})",
                 }
             )
         )
 """.strip()
-
-        result = await invoke_code_cell(session, code, timeout=timeout)
+        close_code = f"exec({code!r}, {{'namespace': globals(), '_name': {connection_name!r}}})"
+        result = await invoke_code_cell(session, close_code, timeout=timeout)
         payload = _parse_last_line_json(result.stdout)
         return {
             "ok": _ok_from_payload_or_result(payload, result.status),

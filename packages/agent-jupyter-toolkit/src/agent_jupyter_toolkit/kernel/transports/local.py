@@ -296,7 +296,8 @@ class LocalTransport(KernelTransport):
         state = ExecutionState(max_output_bytes=self._max_output_bytes)
 
         # Trigger pre-execution hooks for instrumentation/logging
-        kernel_hooks.trigger_before_execute_hooks(code)
+        if not silent:
+            kernel_hooks.trigger_before_execute_hooks(code)
 
         callbacks = OutputCallbackDispatcher(
             output_callback,
@@ -308,7 +309,8 @@ class LocalTransport(KernelTransport):
         # Custom output hook to capture outputs for our result object
         def output_hook(msg: dict[str, Any]) -> None:
             """Capture IOPub messages and fold them into our ExecutionResult."""
-            kernel_hooks.trigger_output_hooks(msg)
+            if not silent:
+                kernel_hooks.trigger_output_hooks(msg)
             if state.apply(msg):
                 callbacks.publish()
 
@@ -382,7 +384,7 @@ class LocalTransport(KernelTransport):
         if callback_error is not None:
             kernel_hooks.trigger_on_error_hooks(callback_error)
         callbacks.apply_to(res)
-        if completed_request:
+        if completed_request and not silent:
             kernel_hooks.trigger_after_execute_hooks(res)
 
         return res

@@ -24,7 +24,6 @@ Example:
     ```
 """
 
-import base64
 import json
 import keyword
 from typing import TYPE_CHECKING, Any
@@ -32,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .session import Session
 
+from .python_helper import run_python_helper
 from .types import VariableDescription
 from .variable_ops import VARIABLE_OPS
 
@@ -86,82 +86,32 @@ class VariableManager:
             raise ValueError(f"Unsupported variable transfer mimetype: {mimetype!r}")
 
         try:
-            json_str = json.dumps(value, allow_nan=False, separators=(",", ":"))
+            json.dumps(value, allow_nan=False)
         except (TypeError, ValueError) as exc:
-            raise TypeError(
-                "VariableManager.set only accepts JSON-compatible values; "
-                "construct other Python objects inside the kernel"
-            ) from exc
-
-        b64 = base64.b64encode(json_str.encode()).decode("ascii")
-        code = (
-            f"import base64 as _b64, json as _json; "
-            f"{name} = _json.loads(_b64.b64decode({b64!r}).decode())"
+            raise TypeError("VariableManager.set only accepts JSON-compatible values") from exc
+        await run_python_helper(
+            self.session,
+            VARIABLE_OPS.get(self.language, "set"),
+            inputs={"name": name, "value": value},
         )
-        result = await self.session.execute(code, store_history=False)
-        if result.status != "ok":
-            detail = result.stderr or "variable assignment failed"
-            raise RuntimeError(detail.strip())
+
+    async def lookup(self, name: str) -> tuple[bool, Any]:
+        """Retrieve a JSON value and distinguish a missing name from a bound None."""
+        self._validate_variable_name(name)
+        data = await run_python_helper(
+            self.session, VARIABLE_OPS.get(self.language, "get"), inputs={"name": name}
+        )
+        return data["found"], data["value"]
 
     async def get(self, name: str) -> Any:
-        """
-        Get a variable from the kernel as its native Python object.
-
-        Args:
-            name: Variable name to retrieve
-
-        Returns:
-            The variable value, or None if the variable doesn't exist
-
-        Raises:
-            Exception: If the variable retrieval fails
-        """
-        self._validate_variable_name(name)
-        code = (
-            "import json as _json; "
-            f"print(_json.dumps(globals().get({name!r}, None), allow_nan=False))"
-        )
-        result = await self.session.execute(code, store_history=False)
-        if result.status != "ok":
-            detail = result.stderr or "variable retrieval failed"
-            raise RuntimeError(detail.strip())
-        out = result.stdout.strip() if result.stdout else ""
-
-        try:
-            return json.loads(out)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise RuntimeError("Variable retrieval returned invalid JSON") from exc
+        """Return a JSON-compatible value, or None when the name is absent."""
+        _, value = await self.lookup(name)
+        return value
 
     async def list(self, *, detailed: bool = False) -> list[str] | list[VariableDescription]:
-        """
-        List variables in the kernel namespace.
-
-        Returns:
-            List of variable names (default) or variable descriptions when detailed
-
-        Raises:
-            Exception: If the variable listing fails
-        """
-        if self.language != "python":
-            raise ValueError(f"Language '{self.language}' not supported")
-
+        """List user data, optionally including Python type and shallow size."""
         op = "list_detailed" if detailed else "list"
-        code = VARIABLE_OPS.get(self.language, op)
-
-        result = await self.session.execute(code, store_history=False)
-        if result.status != "ok":
-            detail = result.stderr or "variable listing failed"
-            raise RuntimeError(detail.strip())
-        out = result.stdout.strip() if result.stdout else ""
-        if not out:
-            raise RuntimeError("Variable listing produced no JSON output")
-
-        try:
-            payload = json.loads(out)
-            if detailed and isinstance(payload, list):
-                return [v for v in payload if isinstance(v, dict)]
-            if not detailed and isinstance(payload, list):
-                return [v for v in payload if isinstance(v, str)]
+        payload = await run_python_helper(self.session, VARIABLE_OPS.get(self.language, op))
+        if not isinstance(payload, list):
             raise RuntimeError("Variable listing returned an unexpected JSON value")
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise RuntimeError("Variable listing returned invalid JSON") from exc
+        return payload

@@ -6,8 +6,6 @@ These tests verify:
   - NotebookSession.install_packages() / uninstall_packages() / get_tracked_dependencies()
 """
 
-import contextlib
-import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,11 +25,15 @@ class InlineKernel:
     async def is_alive(self):
         return True
 
-    async def execute(self, code, **_kwargs):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            exec(code, {})
-        return ExecutionResult(status="ok", stdout=output.getvalue())
+    async def execute(self, code, *, user_expressions, silent, store_history, **kwargs):
+        assert silent and not store_history
+        scope = {}
+        exec(code, scope)
+        replies = {}
+        for name, expression in user_expressions.items():
+            value = eval(expression, scope)
+            replies[name] = {"status": "ok", "data": {"application/json": value.data}}
+        return ExecutionResult(status="ok", user_expressions=replies)
 
 
 # ---------------------------------------------------------------------------
