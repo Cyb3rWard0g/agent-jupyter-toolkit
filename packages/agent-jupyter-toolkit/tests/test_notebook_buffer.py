@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from agent_jupyter_toolkit.notebook import NotebookBuffer, make_document_transport
@@ -104,3 +106,42 @@ async def test_background_failure_retries_on_close(tmp_path, monkeypatch, caplog
         assert "Background notebook save failed" in caplog.text
     await transport.stop()
     assert (await transport.get_cell(0))["source"] == "persist_me = True"
+
+
+async def test_explicit_commit_bypasses_debounce_and_detects_stale_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "immediate.ipynb"
+    tr = make_document_transport("local", local_path=str(path), local_autosave_delay=60)
+    await tr.start()
+    try:
+        await tr.append_code_cell("pending")
+        buffer = NotebookBuffer(tr)
+        await buffer.load()
+        buffer.append_code_cell("buffered")
+        with monkeypatch.context() as patch:
+
+            def fail(_):
+                raise OSError("full")
+
+            patch.setattr(tr, "_atomic_write", fail)
+            with pytest.raises(OSError):
+                await buffer.commit()
+        assert buffer.dirty
+        await buffer.commit()
+        assert not buffer.dirty
+        assert [c["source"] for c in json.loads(path.read_text())["cells"]] == [
+            ["pending"],
+            ["buffered"],
+        ]
+        peer = make_document_transport("local", local_path=str(path))
+        await peer.append_code_cell("peer")
+        buffer[0]["source"] = "stale"
+        with pytest.raises(RuntimeError, match="changed"):
+            await buffer.commit()
+        assert buffer.dirty
+        assert await peer.get_cell_source(2) == "peer"
+        path.rename(tmp_path / "renamed.ipynb")
+        with pytest.raises(RuntimeError, match="disappeared"):
+            await buffer.commit()
+        assert not path.exists()
+    finally:
+        await tr.stop()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import uuid
@@ -104,6 +105,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         self._autosave_delay = autosave_delay if autosave_delay and autosave_delay > 0 else None
         self._on_change: list[Callable[[dict[str, Any]], None]] = []
         self._dirty_nb: NotebookNode | None = None
+        self.last_modified: str | None = None
         self._pending_write: asyncio.Task | None = None
         self._lock = asyncio.Lock()
 
@@ -127,6 +129,10 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     async def stop(self) -> None:
         """Flush pending writes (if any)."""
+        await self.flush()
+
+    async def flush(self) -> None:
+        """Persist queued edits immediately, retaining them on failure."""
         async with self._lock:
             await self._flush_pending_write()
 
@@ -135,12 +141,36 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         return True
 
     async def fetch(self) -> dict[str, Any]:
-        """
-        Read and return the notebook as a plain nbformat-like dict.
-
-        """
+        """Return a snapshot of the current notebook and record its revision."""
         async with self._lock:
-            return json.loads(nbformat.v4.writes(self._load_nb(), split_lines=False))
+            snapshot = nbformat.v4.writes(self._load_nb(), split_lines=False)
+            self.last_modified = hashlib.sha256(snapshot.encode()).hexdigest()
+            return json.loads(snapshot)
+
+    async def save_snapshot(self, content: dict[str, Any], expected_revision: str | None) -> None:
+        """Commit buffered edits immediately, even if ordinary writes are debounced."""
+        node = nbformat.v4.to_notebook(deepcopy(content))
+        prepare_notebook_write(node)
+        async with self._lock:
+            try:
+                current = nbformat.v4.writes(self._load_nb(), split_lines=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "Notebook disappeared since load. Reload before saving."
+                ) from exc
+            if hashlib.sha256(current.encode()).hexdigest() != expected_revision:
+                raise RuntimeError("Notebook changed since load. Reload before saving.")
+            # No await between verification and atomic replacement. A pending
+            # autosave is already included in the loaded snapshot.
+            self._atomic_write(node)
+            self._dirty_nb = None
+            if self._pending_write:
+                self._pending_write.cancel()
+                self._pending_write = None
+            snapshot = nbformat.v4.writes(node, split_lines=False)
+            self.last_modified = hashlib.sha256(snapshot.encode()).hexdigest()
+        for cb in self._on_change:
+            cb({"op": "save"})
 
     async def get_cell(self, index: int) -> dict[str, Any]:
         """Return the cell at *index* as a plain dict.

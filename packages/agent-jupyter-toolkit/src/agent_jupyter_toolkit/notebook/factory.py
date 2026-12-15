@@ -66,7 +66,7 @@ def make_document_transport(
     editing via Yjs when available.
 
     Args:
-        mode: Transport mode - "local" for file system, "server" for remote Jupyter
+        mode: "local" for files, "server" or "remote" for Jupyter, "none" for execution only
         local_path: File system path to .ipynb file (required for local mode)
         remote_base: Jupyter server base URL (e.g., http://localhost:8888)
         remote_path: Notebook path relative to server root (e.g., notebooks/analysis.ipynb)
@@ -171,12 +171,17 @@ def make_document_transport(
             contents.collaboration_mode = "disabled"
             return contents
 
-    # Missing configuration fallback (execution-only)
+    if mode != "none":
+        raise ValueError(
+            "Provide local_path for local mode or remote_base and remote_path for server mode"
+        )
+
+    # Explicit execution-only mode
     class _NoopDoc:
         """
         No-op document transport that provides minimal functionality without persistence.
 
-        Used as a fallback when no valid configuration is provided. This allows
+        Use mode="none" for execution without a document. This allows
         execution-only scenarios where notebook structure isn't needed, but the
         transport interface must still be satisfied.
 
@@ -214,41 +219,14 @@ def make_document_transport(
         async def save(self, content: dict[str, Any]) -> None:
             raise NotImplementedError("No notebook document is configured")
 
-        async def append_code_cell(self, *args, **kwargs) -> int:
-            """Append code cell (no-op), returns index 0."""
-            return 0
+        async def _unsupported(self, *args, **kwargs):
+            raise NotImplementedError("No notebook document is configured")
 
-        async def append_code_cell_with_id(self, *args, **kwargs) -> tuple[int, str]:
-            """No-op documents cannot create stable notebook cells."""
-            raise RuntimeError("No notebook document is configured")
-
-        async def insert_code_cell(self, *args, **kwargs) -> None:
-            """Insert code cell (no-op)."""
-            ...
-
-        async def update_cell_outputs(self, *args, **kwargs) -> None:
-            """Update cell outputs (no-op)."""
-            ...
-
-        async def append_markdown_cell(self, *args, **kwargs) -> int:
-            """Append markdown cell (no-op), returns index 0."""
-            return 0
-
-        async def insert_markdown_cell(self, *args, **kwargs) -> None:
-            """Insert markdown cell (no-op)."""
-            ...
-
-        async def set_cell_source(self, *args, **kwargs) -> None:
-            """Set cell source (no-op)."""
-            ...
-
-        async def set_cell_source_by_id(self, *args, **kwargs) -> int:
-            """No-op transport has no cells."""
-            raise KeyError("No notebook document is configured")
-
-        async def delete_cell(self, *args, **kwargs) -> None:
-            """Delete cell (no-op)."""
-            ...
+        append_code_cell = append_code_cell_with_id = insert_code_cell = _unsupported
+        append_markdown_cell = insert_markdown_cell = _unsupported
+        set_cell_source = set_cell_source_by_id = _unsupported
+        update_cell_outputs = update_cell_outputs_by_id = _unsupported
+        delete_cell = delete_cell_by_id = move_cell_by_id = _unsupported
 
         async def resolve_cell_index(self, cell_id: str) -> int:
             """No-op transport has no cells."""

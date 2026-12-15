@@ -211,3 +211,11 @@ async def test_noop_doc_cell_reads():
 async def test_invalid_document_mode_does_not_discard_changes():
     with pytest.raises(ValueError, match="Unknown document"):
         make_document_transport(mode="sevrer")
+
+
+async def test_execution_only_mode_is_explicit_and_fails_writes():
+    for mode in ("local", "server"):
+        with pytest.raises(ValueError, match="local_path"):
+            make_document_transport(mode)
+    with pytest.raises(NotImplementedError):
+        await make_document_transport("none").append_code_cell("lost")
