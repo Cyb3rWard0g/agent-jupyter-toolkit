@@ -231,6 +231,9 @@ def register_postgresql_tools(mcp: FastMCP) -> None:
         - ``POSTGRES_DSN``
         - ``DATABASE_URL``
 
+        Forwarding a DSN or password requires a kernel created by this session.
+        For borrowed kernels, configure the kernel environment directly.
+
         If those are not set, it falls back to individual libpq env vars
         (``PGHOST``, ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGPASSWORD``, ``PGSSLMODE``)
         and/or the explicit parameters passed to this tool.
@@ -245,6 +248,16 @@ def register_postgresql_tools(mcp: FastMCP) -> None:
         if not connection_name.isidentifier() or keyword.iskeyword(connection_name):
             return {"ok": False, "error": "Invalid PostgreSQL connection name"}
         session = _get_session(ctx, notebook_path)
+        if (dsn is not None or password is not None or use_mcp_env_dsn) and not (
+            session.kernel.session_info().owns_kernel
+        ):
+            return {
+                "ok": False,
+                "error": (
+                    "Cannot forward a DSN or password to a borrowed kernel. "
+                    "Configure credentials in the kernel environment."
+                ),
+            }
         await ctx.info("Preparing PostgreSQL connection in kernel")
 
         # ── Step 0: Ensure required packages ──────────────────────────

@@ -77,3 +77,25 @@ _params = 'untouched'
             assert not (await tools["postgresql_connect"](ctx=ctx, connection_name="bad()"))["ok"]
         finally:
             kernel_hooks.unregister_before_execute_hook(recorded.append)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options", [{"dsn": "synthetic"}, {"password": "synthetic"}, {"use_mcp_env_dsn": True}]
+)
+async def test_borrowed_kernel_does_not_receive_credentials(monkeypatch, options):
+    server = FastMCP("test")
+    register_postgresql_tools(server)
+    kernel = SimpleNamespace(
+        session_info=lambda: SimpleNamespace(owns_kernel=False), execute=AsyncMock()
+    )
+    monkeypatch.setattr(postgresql, "_get_session", lambda *_: SimpleNamespace(kernel=kernel))
+    install = AsyncMock()
+    monkeypatch.setattr(postgresql, "ensure_packages_with_report", install)
+    result = await server._tool_manager._tools["postgresql_connect"].fn(
+        ctx=SimpleNamespace(info=AsyncMock()), **options
+    )
+    assert not result["ok"] and "borrowed kernel" in result["error"]
+    assert "synthetic" not in str(result)
+    kernel.execute.assert_not_awaited()
+    install.assert_not_awaited()
