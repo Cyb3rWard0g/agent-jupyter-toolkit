@@ -8,6 +8,7 @@ and use sensible defaults for typical AI agent workflows.
 import logging
 
 from ..kernel import ServerConfig, SessionConfig, create_session
+from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from ..notebook import make_document_transport
 from ..notebook.transport import NotebookDocumentTransport
 
@@ -34,6 +35,7 @@ def create_kernel(
     token: str | None = None,
     notebook_path: str | None = None,
     headers: dict[str, str] | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
 ):
     """
     Create a kernel session with simplified parameters.
@@ -105,6 +107,7 @@ def create_kernel(
                     notebook_path=notebook_path,
                     startup_timeout=startup_timeout,
                     max_output_bytes=max_output_bytes,
+                    max_message_bytes=max_message_bytes,
                     output_callback_timeout=output_callback_timeout,
                 ),
             )
@@ -122,6 +125,7 @@ def create_notebook_transport(
     base_url: str | None = None,
     token: str | None = None,
     headers: dict[str, str] | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
     # Collaboration options
     prefer_collab: bool = False,
     collaboration_mode: str | None = None,
@@ -176,7 +180,7 @@ def create_notebook_transport(
             collaboration_mode="disabled",
             local_autosave_delay=local_autosave_delay,
         )
-    elif mode == "remote":
+    elif mode in ("remote", "server"):
         if not base_url:
             logger.error("base_url required for remote mode")
             raise ValueError("base_url required for remote mode")
@@ -197,6 +201,7 @@ def create_notebook_transport(
             headers_json=headers_json,
             prefer_collab=prefer_collab,
             collaboration_mode=collaboration_mode,
+            max_message_bytes=max_message_bytes,
             create_if_missing=create_if_missing,
             local_autosave_delay=local_autosave_delay,
         )

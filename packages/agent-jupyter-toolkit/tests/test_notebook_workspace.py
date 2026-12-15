@@ -227,6 +227,10 @@ async def test_local_workspace_switching_keeps_kernel_state_and_saved_notebooks(
     for path, expected in [("analysis.ipynb", "10"), ("report.ipynb", "99")]:
         notebook = nbformat.read(tmp_path / path, as_version=4)
         assert notebook.cells[-1].outputs[0].text.strip() == expected
+        assert notebook.metadata.kernelspec.name == "python3"
+        assert notebook.metadata.kernelspec.display_name
+        assert notebook.metadata.language_info.name == "python"
+        assert notebook.metadata.language_info.version
 
 
 @pytest.mark.asyncio
@@ -729,3 +733,20 @@ async def test_remote_delete_checks_contents_type_and_path(monkeypatch):
     client.responses["GET", url] = FakeResponse(404)
     assert await manager.delete("test.ipynb")
     assert client.requests == [("GET", url, {"content": "0"})] * 2
+
+
+@pytest.mark.asyncio
+async def test_relative_kernel_cwd_preserves_existing_metadata(tmp_path):
+    import nbformat
+
+    path = tmp_path / "analysis.ipynb"
+    original = {"kernelspec": {"name": "existing", "display_name": "My kernel"}}
+    nbformat.write(nbformat.v4.new_notebook(metadata=original), path)
+    (tmp_path / "note.txt").write_text("local")
+    async with NotebookWorkspace(NotebookWorkspaceConfig(notebook_cwd=True)) as workspace:
+        session = await workspace.open(str(path))
+        _, result = await session.append_and_run(
+            "from pathlib import Path\nprint(Path('note.txt').read_text())"
+        )
+        assert result.stdout.strip() == "local"
+        assert await session.doc.get_metadata() == original

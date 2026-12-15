@@ -29,6 +29,7 @@ import aiohttp
 import pycrdt
 from jupyter_ydoc import YNotebook
 
+from ....kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from ...cells import CellMove, cell_index
 from ...transport import NotebookDocumentTransport
 from ...types import CellDeletedError, CellSourceChangedError
@@ -129,7 +130,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         headers: dict[str, str] | None = None,
         username: str = "agent",
         heartbeat: int = 30,
-        max_message_bytes: int = 72 * 1024 * 1024,
+        max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
         create_if_missing: bool = False,
     ) -> None:
         self._base = base_url.rstrip("/")
@@ -149,6 +150,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
         self._username = username
         self._heartbeat = int(heartbeat)
+        self.created = False
         self._create_if_missing = create_if_missing
 
         # HTTP/WS resources
@@ -232,6 +234,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                     check_exists=True,
                     timeout=5.0,
                 )
+                self.created = created
                 if created:
                     wslog.info("Notebook created successfully via Contents API: %s", self._path)
             except Exception as e:

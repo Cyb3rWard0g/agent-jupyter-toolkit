@@ -259,6 +259,22 @@ class Session:
         """
         return await self._transport.kernel_info()
 
+    async def notebook_metadata(self) -> dict:
+        """Build notebook metadata from the running kernel and its selected spec."""
+        info = await self.kernel_info()
+        metadata = {}
+        language = info.language_info
+        if language.get("name"):
+            metadata["language_info"] = dict(language)
+        manager = self.kernel_manager
+        name = manager.kernel_name if manager else getattr(self._transport, "kernel_name", None)
+        if name:
+            spec = {"name": name, "display_name": manager.kernel_display_name if manager else name}
+            if language.get("name"):
+                spec["language"] = language["name"]
+            metadata["kernelspec"] = spec
+        return metadata
+
     def session_info(self) -> SessionInfo:
         """Return kernel identity and resource ownership without credentials."""
         manager = self.kernel_manager

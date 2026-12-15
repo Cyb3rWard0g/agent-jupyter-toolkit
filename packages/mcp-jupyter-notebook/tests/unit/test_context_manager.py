@@ -39,6 +39,7 @@ def test_mcp_configuration_builds_the_same_core_server_transports(monkeypatch):
             "collaboration_mode": "required",
             "transport": "streamable-http",
             "port": 8123,
+            "max_message_bytes": 1234567,
         }
     )
     headers["X-Test"] = "changed after construction"
@@ -49,6 +50,7 @@ def test_mcp_configuration_builds_the_same_core_server_transports(monkeypatch):
         base_url="https://jupyter.example.test",
         token="test-token",
         headers={"X-Test": "original"},
+        max_message_bytes=1234567,
         kernel_name="custom-python",
         notebook_path="analysis.ipynb",
     )
@@ -58,6 +60,7 @@ def test_mcp_configuration_builds_the_same_core_server_transports(monkeypatch):
         base_url="https://jupyter.example.test",
         token="test-token",
         headers={"X-Test": "original"},
+        max_message_bytes=1234567,
         prefer_collab=False,
         collaboration_mode="required",
         create_if_missing=True,

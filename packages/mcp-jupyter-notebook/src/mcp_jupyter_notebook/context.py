@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from agent_jupyter_toolkit.kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from agent_jupyter_toolkit.notebook import NotebookWorkspace, NotebookWorkspaceConfig
 
 if TYPE_CHECKING:
-    from agent_jupyter_toolkit.notebook import NotebookSession
+    from agent_jupyter_toolkit.kernel.types import DEFAULT_MAX_MESSAGE_BYTES
+from agent_jupyter_toolkit.notebook import NotebookSession
 
 
 class SessionManager(NotebookWorkspace):
@@ -29,6 +31,8 @@ class SessionManager(NotebookWorkspace):
                 prefer_collab=config.get("prefer_collab", True),
                 collaboration_mode=config.get("collaboration_mode"),
                 transport_encryption=config.get("transport_encryption", "disabled"),
+                notebook_cwd=config.get("notebook_cwd", False),
+                max_message_bytes=config.get("max_message_bytes", DEFAULT_MAX_MESSAGE_BYTES),
                 dataset_root=config.get("dataset_root"),
                 kernel_dataset_root=config.get("kernel_dataset_root"),
             ),

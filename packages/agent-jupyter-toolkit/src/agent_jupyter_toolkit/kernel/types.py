@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 
 # Type Aliases
 OutputCallback = Callable[[list[dict[str, Any]], int | None], Awaitable[None]]
+DEFAULT_MAX_MESSAGE_BYTES = 72 * 1024 * 1024
 TRANSPORT_ENCRYPTION_MODES = ("disabled", "auto", "required")
 
 
@@ -76,7 +77,7 @@ class ServerConfig:
     max_output_bytes: int | None = 50 * 1024 * 1024
     output_callback_timeout: float | None = 30.0
 
-    max_message_bytes: int = 72 * 1024 * 1024
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
 
     def __post_init__(self) -> None:
         if self.max_message_bytes <= 0:

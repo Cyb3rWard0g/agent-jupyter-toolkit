@@ -124,6 +124,7 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         self._session: aiohttp.ClientSession | None = None
         self._on_change: list[Callable[[dict[str, Any]], None]] = []
         self._lock: asyncio.Lock = asyncio.Lock()
+        self.created = False
         self._create_if_missing = bool(create_if_missing)
         self._timeout = float(request_timeout)
 
@@ -161,6 +162,7 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
                     check_exists=True,
                     timeout=self._timeout,
                 )
+                self.created = created
                 if created:
                     log.info("Notebook created successfully at %s", self._path)
             except Exception as e:

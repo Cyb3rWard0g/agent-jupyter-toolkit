@@ -23,7 +23,7 @@ IsOpen = Callable[[str], bool]
 class WorkspaceFileBackend(Protocol):
     """Storage operations needed by a notebook workspace."""
 
-    async def ensure_notebook(self, path: str) -> None: ...
+    async def ensure_notebook(self, path: str) -> bool: ...
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen
@@ -37,13 +37,18 @@ class WorkspaceFileBackend(Protocol):
 class LocalWorkspaceFiles:
     """Discover, create, and delete notebooks on the local filesystem."""
 
-    async def ensure_notebook(self, path: str) -> None:
+    async def ensure_notebook(self, path: str) -> bool:
         notebook_path = local_notebook_path(path)
         if notebook_path.exists():
-            return
-        log.info("Creating new notebook: %s", notebook_path)
+            return False
         notebook_path.parent.mkdir(parents=True, exist_ok=True)
-        nbformat.write(nbformat.v4.new_notebook(), str(notebook_path))
+        try:
+            with notebook_path.open("x", encoding="utf-8") as stream:
+                nbformat.write(nbformat.v4.new_notebook(), stream)
+        except FileExistsError:
+            return False
+        log.info("Created notebook: %s", notebook_path)
+        return True
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen
@@ -122,9 +127,9 @@ class ServerWorkspaceFiles:
         if token:
             self._headers["Authorization"] = f"Token {token}"
 
-    async def ensure_notebook(self, path: str) -> None:
+    async def ensure_notebook(self, path: str) -> bool:
         # The document transport owns remote creation and its startup checks.
-        return None
+        return False
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen

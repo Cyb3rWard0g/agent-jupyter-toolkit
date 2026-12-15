@@ -104,6 +104,7 @@ class ServerTransport(KernelTransport):
 
         # Kernel and WebSocket state
         self._kernel_id: str | None = None
+        self.kernel_name = self.cfg.kernel_name
         self._server_session_id: str | None = None
         self._owns_kernel = False
         self._owns_session = False
@@ -231,6 +232,7 @@ class ServerTransport(KernelTransport):
                         await self._release_unused_kernel(reserved)
             self._server_session_id = sess.get("id")
             self._kernel_id = sess["kernel"]["id"]
+            self.kernel_name = sess["kernel"].get("name") or self.cfg.kernel_name
         else:
             # Standalone mode: create isolated kernel not tied to any notebook
             self._kernel_id = await self._create_kernel(self.cfg.kernel_name)

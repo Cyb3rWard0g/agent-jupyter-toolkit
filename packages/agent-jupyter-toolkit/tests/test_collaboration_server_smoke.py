@@ -107,3 +107,30 @@ async def test_two_collaboration_clients_merge_source_and_output_updates():
     finally:
         await second.stop()
         await first.stop()
+
+
+@skip_collaboration
+async def test_large_collaboration_update_reaches_peer():
+    import uuid
+
+    options = dict(
+        mode="server",
+        path=f"large-{uuid.uuid4().hex}.ipynb",
+        base_url=os.environ["JAT_COLLAB_URL"],
+        token=os.getenv("JAT_COLLAB_TOKEN"),
+        collaboration_mode="required",
+        max_message_bytes=8 * 1024 * 1024,
+    )
+    first = create_notebook_transport(**options)
+    second = create_notebook_transport(**options)
+    try:
+        await first.start()
+        await second.start()
+        value = "a" * (5 * 1024 * 1024)
+        await first.update_metadata({"large": value})
+        async with asyncio.timeout(10):
+            while (await second.get_metadata()).get("large") != value:
+                await asyncio.sleep(0.1)
+    finally:
+        await second.stop()
+        await first.stop()

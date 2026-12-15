@@ -230,3 +230,26 @@ async def test_server_message_limits_and_stdin():
                 "from IPython.display import display\ndisplay({'text/plain':'x'*131072},raw=True)",
                 timeout=10,
             )
+
+
+@skip_server
+@pytest.mark.parametrize("collaboration", ["disabled", "required"])
+async def test_new_server_notebook_kernel_metadata(collaboration):
+    from agent_jupyter_toolkit.notebook import NotebookWorkspace, NotebookWorkspaceConfig
+
+    if collaboration == "required" and "JAT_COLLAB_URL" not in os.environ:
+        pytest.skip("Needs collaboration")
+    prefix = "JAT_SERVER" if collaboration == "disabled" else "JAT_COLLAB"
+    config = NotebookWorkspaceConfig(
+        mode="server",
+        base_url=os.environ[f"{prefix}_URL"],
+        token=os.getenv(f"{prefix}_TOKEN"),
+        collaboration_mode=collaboration,
+    )
+    async with NotebookWorkspace(config) as workspace:
+        path = f"metadata-{uuid.uuid4().hex}.ipynb"
+        session = await workspace.open(path)
+        metadata = await session.doc.get_metadata()
+        assert metadata["kernelspec"]["name"] == "python3"
+        assert metadata["language_info"]["name"] == "python"
+        await workspace.delete(path)

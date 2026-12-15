@@ -256,6 +256,11 @@ class KernelManager:
         return self._kc
 
     @property
+    def kernel_display_name(self) -> str:
+        """Return the local kernelspec display name for notebook metadata."""
+        return self._km.kernel_spec.display_name if self._km is not None else self.kernel_name
+
+    @property
     def owns_kernel(self) -> bool:
         return self._owns_kernel
 

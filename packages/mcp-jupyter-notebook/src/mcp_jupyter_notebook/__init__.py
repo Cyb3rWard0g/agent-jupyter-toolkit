@@ -48,6 +48,17 @@ def main() -> None:
         help="Kernel name (default: python3)",
     )
     parser.add_argument(
+        "--notebook-cwd",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Start local kernels in the notebook directory",
+    )
+    parser.add_argument(
+        "--max-message-bytes",
+        type=int,
+        help="Maximum bytes per server WebSocket message",
+    )
+    parser.add_argument(
         "--transport-encryption",
         choices=TRANSPORT_ENCRYPTION_MODES,
         help="CurveZMQ policy for local kernel channels (default: disabled)",

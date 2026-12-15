@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..kernel.types import validate_transport_encryption
+from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES, validate_transport_encryption
 from ._workspace_files import create_workspace_file_backend, server_delete_path
 from .config import local_notebook_path
 from .datasets import NotebookDatasets
@@ -37,11 +37,17 @@ class NotebookWorkspaceConfig:
     transport_encryption: str = "disabled"
     dataset_root: str | Path | None = None
     kernel_dataset_root: str | None = None
+    notebook_cwd: bool = False
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
 
     def __post_init__(self) -> None:
         if self.mode not in {"local", "server"}:
             raise ValueError("Workspace mode must be 'local' or 'server'")
         validate_transport_encryption(self.transport_encryption, local=self.mode == "local")
+        if self.notebook_cwd and self.mode != "local":
+            raise ValueError("notebook_cwd requires a local workspace")
+        if self.max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
         if self.kernel_dataset_root is not None and self.dataset_root is None:
             raise ValueError("kernel_dataset_root requires dataset_root")
 
@@ -443,10 +449,22 @@ class NotebookWorkspace:
         """Build, start, and register one shared in-flight session."""
         session: NotebookSession | None = None
         try:
-            await self._file_backend.ensure_notebook(path)
+            created = await self._file_backend.ensure_notebook(path)
             log.info("Opening notebook session: %s", path)
             session = self._build_session(path)
             await session.start()
+            if hasattr(session, "kernel") and (created or getattr(session.doc, "created", False)):
+                defaults = await session.kernel.notebook_metadata()
+                existing = await session.doc.get_metadata()
+                # YNotebook initializes both maps with empty names. Retain any
+                # values already supplied by a collaborator.
+                missing = {}
+                for key, value in defaults.items():
+                    current = existing.get(key) or {}
+                    if not current.get("name"):
+                        missing[key] = {**value, **{k: v for k, v in current.items() if v != ""}}
+                if missing:
+                    await session.doc.update_metadata(missing)
             async with self._registry_lock:
                 self._sessions[path] = session
                 if self.default_path is None:
@@ -512,6 +530,7 @@ class NotebookWorkspace:
                 headers=headers,
                 kernel_name=kernel_name,
                 notebook_path=notebook_path,
+                max_message_bytes=cfg.max_message_bytes,
             )
             doc = create_notebook_transport(
                 "remote",
@@ -521,13 +540,17 @@ class NotebookWorkspace:
                 headers=headers,
                 prefer_collab=cfg.prefer_collab,
                 collaboration_mode=cfg.collaboration_mode,
+                max_message_bytes=cfg.max_message_bytes,
                 create_if_missing=True,
             )
             return NotebookSession(kernel=kernel, doc=doc)
 
         # local mode
         kernel = create_kernel(
-            "local", kernel_name=kernel_name, transport_encryption=cfg.transport_encryption
+            "local",
+            kernel_name=kernel_name,
+            transport_encryption=cfg.transport_encryption,
+            cwd=str(Path(notebook_path).parent) if cfg.notebook_cwd else None,
         )
         doc = create_notebook_transport(
             "local",

@@ -20,6 +20,14 @@ class CollaborationFallbackTransport:
         self._started = False
 
     @property
+    def created(self) -> bool:
+        # The collaboration attempt can create the file before falling back.
+        return bool(
+            getattr(self._collaboration, "created", False)
+            or getattr(self._active, "created", False)
+        )
+
+    @property
     def selected_transport(self) -> str:
         return "collaboration" if self._active is self._collaboration else "contents"
 

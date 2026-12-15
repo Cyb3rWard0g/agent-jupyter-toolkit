@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal, cast
 
+from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from .transport import NotebookDocumentTransport
 from .transports.contents import ContentsApiDocumentTransport
 from .transports.local_file import LocalFileDocumentTransport
@@ -54,6 +55,7 @@ def make_document_transport(
     collaboration_mode: str | None = None,
     create_if_missing: bool = False,
     local_autosave_delay: float | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
 ) -> NotebookDocumentTransport:
     """
     Create a NotebookDocumentTransport based on runtime configuration.
@@ -114,6 +116,10 @@ def make_document_transport(
         scenarios).
     """
     mode = (mode or "").lower()
+    if mode == "remote":
+        mode = "server"
+    if mode not in {"local", "server", "none"}:
+        raise ValueError(f"Unknown document transport mode: {mode}")
     resolved_collaboration = _resolve_collaboration_mode(collaboration_mode, prefer_collab)
     if collaboration_mode is not None and resolved_collaboration != "disabled" and mode != "server":
         raise ValueError("collaboration_mode requires mode='server'")
@@ -137,6 +143,7 @@ def make_document_transport(
                 token=token,
                 headers=headers,
                 create_if_missing=create_if_missing,
+                max_message_bytes=max_message_bytes,
             )
             contents = ContentsApiDocumentTransport(
                 remote_base,
@@ -173,7 +180,7 @@ def make_document_transport(
         execution-only scenarios where notebook structure isn't needed, but the
         transport interface must still be satisfied.
 
-        All methods are no-ops except fetch() which returns a minimal empty notebook.
+        Reads expose an empty notebook. Snapshot saves report missing persistence.
         """
 
         async def start(self) -> None:

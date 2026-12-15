@@ -180,3 +180,17 @@ async def test_http_transport_uses_supported_sdk_bind_configuration(monkeypatch,
         run.assert_awaited_once_with()
         assert server.settings.host == "127.0.0.1"
         assert server.settings.port == 8123
+
+
+def test_workspace_limits_and_local_notebook_cwd(monkeypatch):
+    monkeypatch.setenv("MCP_JUPYTER_NOTEBOOK_CWD", "yes")
+    monkeypatch.setenv("MCP_JUPYTER_MAX_MESSAGE_BYTES", "1234567")
+    cfg = process_config(_config_args(mode="local"))
+    assert cfg["notebook_cwd"]
+    assert cfg["max_message_bytes"] == 1234567
+    with pytest.raises(ValueError, match="notebook_cwd"):
+        process_config(_config_args(mode="server"))
+    cfg = process_config(_config_args(mode="server", notebook_cwd=False, max_message_bytes=4321))
+    assert cfg["max_message_bytes"] == 4321
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        process_config(_config_args(mode="local", max_message_bytes=0))

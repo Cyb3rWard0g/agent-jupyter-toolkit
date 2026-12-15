@@ -183,7 +183,7 @@ async def test_session_cell_reads_after_execution(tmp_path):
 async def test_noop_doc_cell_reads():
     """NoopDoc should have 0 cells and raise IndexError on reads."""
     doc = make_document_transport(
-        mode="invalid",  # triggers NoopDoc
+        mode="none",
         local_path=None,
         remote_base=None,
         remote_path=None,
@@ -206,3 +206,8 @@ async def test_noop_doc_cell_reads():
 
     with pytest.raises(IndexError):
         await doc.move_cell(0, 1)
+
+
+async def test_invalid_document_mode_does_not_discard_changes():
+    with pytest.raises(ValueError, match="Unknown document"):
+        make_document_transport(mode="sevrer")
