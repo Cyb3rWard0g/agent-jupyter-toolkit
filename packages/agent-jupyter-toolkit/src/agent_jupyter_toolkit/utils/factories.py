@@ -20,6 +20,7 @@ def create_kernel(
     # Local options
     kernel_name: str = "python3",
     connection_file: str | None = None,
+    allow_attached_interrupt: bool = False,
     packer: str | None = None,
     startup_timeout: float = 60.0,
     cwd: str | None = None,
@@ -63,12 +64,15 @@ def create_kernel(
         )
     """
     if mode == "local":
+        if any(option is not None for option in (base_url, token, headers, notebook_path)):
+            raise ValueError("Server options are incompatible with local mode")
         logger.debug(f"Creating local kernel session with kernel_name={kernel_name}")
         return create_session(
             SessionConfig(
                 mode="local",
                 kernel_name=kernel_name,
                 connection_file_name=connection_file,
+                allow_attached_interrupt=allow_attached_interrupt,
                 packer=packer,
                 startup_timeout=startup_timeout,
                 cwd=cwd,
@@ -79,7 +83,12 @@ def create_kernel(
                 transport_encryption=transport_encryption,
             )
         )
-    elif mode == "remote":
+    elif mode in ("remote", "server"):
+        if (
+            any(option is not None for option in (connection_file, packer, cwd, env, kernel_args))
+            or allow_attached_interrupt
+        ):
+            raise ValueError("Local kernel options are incompatible with server mode")
         if not base_url:
             logger.error("base_url required for remote mode")
             raise ValueError("base_url required for remote mode")
@@ -94,6 +103,7 @@ def create_kernel(
                     headers=headers,
                     kernel_name=kernel_name,
                     notebook_path=notebook_path,
+                    startup_timeout=startup_timeout,
                     max_output_bytes=max_output_bytes,
                     output_callback_timeout=output_callback_timeout,
                 ),

@@ -5,10 +5,12 @@ into a normalized `ExecutionResult`.
 
 from __future__ import annotations
 
-import time
 import uuid
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Any
+
+from jupyter_client import protocol_version
 
 from .execution_state import ExecutionState
 from .types import ExecutionResult
@@ -261,9 +263,9 @@ def _mk_header(msg_type: str) -> dict[str, Any]:
         "msg_id": uuid.uuid4().hex,
         "username": "agent-jupyter-toolkit",
         "session": uuid.uuid4().hex,
-        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "date": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "msg_type": msg_type,
-        "version": "5.4",  # Updated to current Jupyter protocol version
+        "version": protocol_version,
     }
 
 

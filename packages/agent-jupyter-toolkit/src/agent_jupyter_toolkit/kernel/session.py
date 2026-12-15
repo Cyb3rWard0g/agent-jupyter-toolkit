@@ -308,12 +308,42 @@ def create_session(config: SessionConfig | None = None) -> Session:
     """
     if config is None:
         config = SessionConfig()
-    if config.mode == "server":
+    if config.mode not in ("local", "server", "remote"):
+        raise ValueError(f"Unknown kernel mode: {config.mode!r}")
+    if config.mode in ("server", "remote"):
         validate_transport_encryption(config.transport_encryption, local=False)
         if not config.server:
             raise ValueError("Server mode requires a ServerConfig")
+        if (
+            any(
+                option is not None
+                for option in (
+                    config.cwd,
+                    config.env,
+                    config.connection_file_name,
+                    config.packer,
+                    config.manager_factory,
+                )
+            )
+            or config.kernel_args
+            or config.allow_attached_interrupt
+        ):
+            raise ValueError("Local kernel options are incompatible with server mode")
+        defaults = SessionConfig()
+        for field in (
+            "kernel_name",
+            "startup_timeout",
+            "max_output_bytes",
+            "output_callback_timeout",
+        ):
+            if getattr(config, field) != getattr(defaults, field):
+                raise ValueError(f"Specify remote {field} on ServerConfig")
         transport = ServerTransport(config.server)
     else:
+        if config.server is not None:
+            raise ValueError("Local mode cannot use ServerConfig")
+        if config.allow_attached_interrupt and not config.connection_file_name:
+            raise ValueError("allow_attached_interrupt requires a connection file")
         transport = LocalTransport(
             kernel_name=config.kernel_name,
             connection_file_name=config.connection_file_name,
@@ -326,5 +356,6 @@ def create_session(config: SessionConfig | None = None) -> Session:
             output_callback_timeout=config.output_callback_timeout,
             transport_encryption=config.transport_encryption,
             manager_factory=config.manager_factory,
+            allow_attached_interrupt=config.allow_attached_interrupt,
         )
     return Session(transport)

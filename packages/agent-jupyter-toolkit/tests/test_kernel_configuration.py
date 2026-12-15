@@ -145,3 +145,21 @@ async def test_curve_policy_for_kernelspec_without_encryption_marker(monkeypatch
     ) as session:
         assert (await session.execute("21 * 2", timeout=10)).status == "ok"
         assert session.session_info().encryption_enabled is False
+
+
+async def test_server_options_cannot_accidentally_launch_local():
+    server = ServerConfig(base_url="https://jupyter.example.test")
+    with pytest.raises(ValueError, match="Unknown"):
+        create_session(SessionConfig(mode="sevrer", server=server))
+    with pytest.raises(ValueError, match="Local"):
+        create_session(SessionConfig(server=server))
+    with pytest.raises(ValueError, match="incompatible"):
+        create_kernel("remote", base_url=server.base_url, cwd="/tmp")
+    remote = create_session(SessionConfig(mode="remote", server=server))
+    assert remote.session_info().transport == "ServerTransport"
+    assert (
+        create_kernel(
+            "server", base_url=server.base_url, startup_timeout=12
+        )._transport.cfg.startup_timeout
+        == 12
+    )

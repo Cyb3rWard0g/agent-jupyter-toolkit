@@ -7,14 +7,43 @@ import asyncio
 import contextlib
 import logging
 import os
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from jupyter_client.asynchronous.client import AsyncKernelClient
+from jupyter_client.channels import AsyncZMQSocketChannel
 from jupyter_client.manager import AsyncKernelManager
 from jupyter_core.paths import jupyter_runtime_dir
 
 from .types import KernelError, UnsupportedKernelCapabilityError, validate_transport_encryption
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ExecutionRequest:
+    """Context for the current task during execute_interactive."""
+
+    metadata: dict | None
+    subshell_id: str | None
+    request_id: str | None = None
+
+
+current_request: ContextVar[ExecutionRequest | None] = ContextVar("current_request", default=None)
+
+
+class ExecutionChannel(AsyncZMQSocketChannel):
+    """Enrich the validated client message before Session.send signs it."""
+
+    def send(self, msg: dict) -> None:
+        request = current_request.get()
+        if request is not None and msg["header"]["msg_type"] == "execute_request":
+            if request.metadata:
+                msg["metadata"].update(request.metadata)
+            if request.subshell_id is not None:
+                msg["header"]["subshell_id"] = request.subshell_id
+            request.request_id = msg["header"]["msg_id"]
+        super().send(msg)
 
 
 class KernelManager:
@@ -38,6 +67,7 @@ class KernelManager:
         self._km: AsyncKernelManager | None = None
         self._kc: AsyncKernelClient | None = None
         self._lock = asyncio.Lock()
+        self.shell_lock = asyncio.Lock()
         self._connection_file_name = connection_file_name
         self._connection_file_path: str | None = None
         self._packer = packer
@@ -84,7 +114,7 @@ class KernelManager:
                     launch_args["env"] = launch_env
                 await self._km.start_kernel(**launch_args)
                 self._owns_kernel = True
-                self._kc = self._km.client()
+                self._kc = self._km.client(shell_channel_class=ExecutionChannel)
                 if self._kc and self._packer:
                     self._kc.session.packer = self._packer
                 self._kc.start_channels()
@@ -123,7 +153,7 @@ class KernelManager:
                 if self._connection_file_path == os.path.abspath(connection_file):
                     return
                 raise KernelError("Kernel already started or connected.")
-            self._kc = AsyncKernelClient()
+            self._kc = AsyncKernelClient(shell_channel_class=ExecutionChannel)
             try:
                 self._kc.load_connection_file(connection_file)
                 if self._packer:
@@ -173,7 +203,7 @@ class KernelManager:
                 with contextlib.suppress(Exception):
                     old_client.stop_channels()
             await self._km.restart_kernel(now=True)
-            self._kc = self._km.client()
+            self._kc = self._km.client(shell_channel_class=ExecutionChannel)
             if self._kc and self._packer:
                 self._kc.session.packer = self._packer
             self._kc.start_channels()
@@ -212,8 +242,11 @@ class KernelManager:
         if self._kc is None:
             return False
         try:
-            reply = await self._kc.kernel_info(reply=True, timeout=5)
-            return reply.get("content", {}).get("status") == "ok"
+            async with asyncio.timeout(5), self.shell_lock:
+                if self._kc is None:
+                    return False
+                reply = await self._kc.kernel_info(reply=True, timeout=5)
+                return reply.get("content", {}).get("status") == "ok"
         except Exception as e:
             logger.warning(f"Kernel health check failed: {e}")
             return False

@@ -394,7 +394,17 @@ async def test_local_control_request_does_not_wait_for_shell_request_lock():
     client = SimpleNamespace(
         session=SimpleNamespace(msg=Mock(return_value=message)),
         control_channel=SimpleNamespace(send=Mock()),
-        _recv_reply=AsyncMock(return_value={"content": {"success": True, "command": "debugInfo"}}),
+        get_control_msg=AsyncMock(
+            side_effect=[
+                {"parent_header": {"msg_id": "other"}, "msg_type": "debug_reply"},
+                {"parent_header": {"msg_id": "debug-1"}, "msg_type": "interrupt_reply"},
+                {
+                    "parent_header": {"msg_id": "debug-1"},
+                    "header": {"msg_type": "debug_reply"},
+                    "content": {"success": True, "command": "debugInfo"},
+                },
+            ]
+        ),
     )
     transport.kernel_manager._kc = client
 
@@ -556,3 +566,49 @@ async def test_server_unregisters_execution_before_waiting_for_final_callback(
 
     assert result.status == "ok"
     assert result.callback_status == "ok"
+
+
+async def test_health_does_not_steal_execution_reply():
+    async with create_session() as session:
+        ready = asyncio.Event()
+
+        async def notify(outputs, count):
+            if any("begin" in item.get("text", "") for item in outputs):
+                ready.set()
+
+        task = asyncio.create_task(
+            session.execute(
+                "import time\nprint('begin',flush=True)\ntime.sleep(0.5)\nprint('end')",
+                timeout=2,
+                output_callback=notify,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            result, healthy = await asyncio.wait_for(
+                asyncio.gather(task, session.kernel_manager.is_healthy()), timeout=4
+            )
+            assert healthy and result.status == "ok" and "end" in result.stdout
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_timeout_preserves_request_identity_and_attached_interrupt():
+    async with create_session() as owner:
+        async with create_session(
+            SessionConfig(
+                connection_file_name=owner.session_info().connection_file,
+                allow_attached_interrupt=True,
+            )
+        ) as attached:
+            result = await owner.execute(
+                "import time\ntime.sleep(8)",
+                timeout=0.3,
+                stop_on_error=False,
+                metadata={"cellId": "slow"},
+            )
+            assert result.timed_out and result.outcome == "unknown" and result.request_id
+            await attached.interrupt()
+            assert (await owner.execute("42", timeout=5)).status == "ok"

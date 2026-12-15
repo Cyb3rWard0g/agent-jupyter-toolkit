@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Callable
+from queue import Empty
 from typing import Any
 
 from jupyter_core.paths import jupyter_runtime_dir
@@ -27,7 +28,7 @@ from ..callbacks import OutputCallbackDispatcher
 from ..execution_state import ExecutionState
 from ..history import decode_history_entries
 from ..hooks import kernel_hooks
-from ..manager import KernelManager
+from ..manager import ExecutionChannel, ExecutionRequest, KernelManager, current_request
 from ..transport import KernelTransport
 from ..types import (
     CompleteResult,
@@ -72,6 +73,7 @@ class LocalTransport(KernelTransport):
         max_output_bytes: int | None = 50 * 1024 * 1024,
         output_callback_timeout: float | None = 30.0,
         transport_encryption: str = "disabled",
+        allow_attached_interrupt: bool = False,
         manager_factory: Callable[..., KernelManager] | None = None,
     ) -> None:
         """
@@ -109,7 +111,8 @@ class LocalTransport(KernelTransport):
             kernel_args=kernel_args,
             transport_encryption=transport_encryption,
         )
-        self._request_lock = asyncio.Lock()
+        self._request_lock = getattr(self._km, "shell_lock", None) or asyncio.Lock()
+        self._allow_attached_interrupt = allow_attached_interrupt
         self._control_lock = asyncio.Lock()
         self._max_output_bytes = max_output_bytes
         self._output_callback_timeout = output_callback_timeout
@@ -314,47 +317,25 @@ class LocalTransport(KernelTransport):
             if state.apply(msg):
                 callbacks.publish()
 
+        request = ExecutionRequest(metadata, subshell_id)
+        token = current_request.set(request)
         try:
-            original_execute = kc.execute
-            if metadata or subshell_id is not None:
-
-                def _execute_with_metadata(
-                    source,
-                    silent=False,
-                    store_history=True,
-                    user_expressions=None,
-                    allow_stdin=None,
-                    stop_on_error=True,
-                ):
-                    content = {
-                        "code": source,
-                        "silent": silent,
-                        "store_history": store_history,
-                        "user_expressions": user_expressions or {},
-                        "allow_stdin": bool(allow_stdin),
-                        "stop_on_error": stop_on_error,
-                    }
-                    message = kc.session.msg("execute_request", content=content, metadata=metadata)
-                    if subshell_id is not None:
-                        message["header"]["subshell_id"] = subshell_id
-                    kc.shell_channel.send(message)
-                    return message["header"]["msg_id"]
-
-                kc.execute = _execute_with_metadata
-            try:
-                reply = await kc.execute_interactive(
-                    code,
-                    silent=silent,
-                    store_history=store_history,
-                    user_expressions=user_expressions,
-                    allow_stdin=allow_stdin,
-                    stop_on_error=stop_on_error,
-                    timeout=timeout,
-                    output_hook=output_hook,
+            if (metadata or subshell_id is not None) and not isinstance(
+                kc.shell_channel, ExecutionChannel
+            ):
+                raise UnsupportedKernelCapabilityError(
+                    "Metadata and subshells require the toolkit execution channel"
                 )
-            finally:
-                if metadata or subshell_id is not None:
-                    kc.execute = original_execute
+            reply = await kc.execute_interactive(
+                code,
+                silent=silent,
+                store_history=store_history,
+                user_expressions=user_expressions,
+                allow_stdin=allow_stdin,
+                stop_on_error=stop_on_error,
+                timeout=timeout,
+                output_hook=output_hook,
+            )
             state.apply({"msg_type": "execute_reply", "content": reply.get("content", {})})
             res = state.result()
             res.request_id = (reply.get("parent_header") or {}).get("msg_id")
@@ -379,7 +360,10 @@ class LocalTransport(KernelTransport):
             res.stderr += f"\n{type(e).__name__}: {e}"
             kernel_hooks.trigger_on_error_hooks(e)
         finally:
+            current_request.reset(token)
             callback_error = await callbacks.finish()
+
+        res.request_id = request.request_id or res.request_id
 
         if callback_error is not None:
             kernel_hooks.trigger_on_error_hooks(callback_error)
@@ -407,6 +391,10 @@ class LocalTransport(KernelTransport):
 
     async def interrupt(self) -> None:
         """Interrupt the running kernel via the KernelManager."""
+        if self._allow_attached_interrupt and not self._km.owns_kernel:
+            reply = await self._control_reply("interrupt_request")
+            self._raise_control_error(reply.get("content") or {}, "interrupt attached kernel")
+            return
         await self._km.interrupt()
 
     async def complete(self, code: str, cursor_pos: int) -> CompleteResult:
@@ -553,11 +541,17 @@ class LocalTransport(KernelTransport):
             client = self._km.client
             message = client.session.msg(msg_type, content=content or {})
             client.control_channel.send(message)
-            return await client._recv_reply(
-                message["header"]["msg_id"],
-                timeout=10,
-                channel="control",
-            )
+            expected = msg_type.removesuffix("_request") + "_reply"
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        reply = await client.get_control_msg(timeout=10)
+                        parent = (reply.get("parent_header") or {}).get("msg_id")
+                        kind = reply.get("msg_type") or reply.get("header", {}).get("msg_type")
+                        if parent == message["header"]["msg_id"] and kind == expected:
+                            return reply
+            except (Empty, TimeoutError) as exc:
+                raise TimeoutError(f"Timed out waiting for {expected}") from exc
 
     @staticmethod
     def _raise_control_error(content: dict, operation: str) -> None:
