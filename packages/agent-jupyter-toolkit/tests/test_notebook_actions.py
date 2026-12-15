@@ -213,6 +213,10 @@ async def test_identity_edit_does_not_resolve_a_stale_index(tmp_path):
         doc.resolve_cell_index = reorder
         actions = NotebookActions(SimpleNamespace(get=lambda _: SimpleNamespace(doc=doc)))
         assert (await actions.cell_source_set_by_id(a, "edited"))["ok"]
+        conflict = await actions.invoke(
+            "cell_source_set_by_id", {"cell_id": a, "source": "overwrite", "expected_source": "a"}
+        )
+        assert not conflict["ok"]
         assert (await doc.get_cell_by_id(a))["source"] == "edited"
         assert (await doc.get_cell_by_id(b))["source"] == "b"
         assert await doc.move_cell_by_id(b, before_cell_id=a) == (1, 0)

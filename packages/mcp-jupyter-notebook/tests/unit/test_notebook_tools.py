@@ -425,9 +425,11 @@ async def test_notebook_cell_source_set_by_id(mock_ctx):
     server = FastMCP("test")
     register_notebook_tools(server)
     tool = server._tool_manager._tools["notebook_cell_source_set_by_id"]
-    result = await tool.fn(cell_id="cell-6", source="x = 42", ctx=mock_ctx)
+    result = await tool.fn(
+        cell_id="cell-6", source="x = 42", expected_source="x = 41", ctx=mock_ctx
+    )
     assert result == {"ok": True, "cell_id": "cell-6", "cell_index": 6, "source": "x = 42"}
-    doc.set_cell_source_by_id.assert_awaited_once_with("cell-6", "x = 42")
+    doc.set_cell_source_by_id.assert_awaited_once_with("cell-6", "x = 42", expected_source="x = 41")
 
 
 @pytest.mark.asyncio

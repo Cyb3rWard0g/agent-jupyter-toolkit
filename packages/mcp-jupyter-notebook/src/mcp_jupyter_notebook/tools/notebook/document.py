@@ -168,10 +168,14 @@ def register_document_tools(
         source: str,
         ctx: Context,
         notebook_path: str | None = None,
+        expected_source: str | None = None,
     ) -> dict[str, Any]:
         await ctx.info(f"Updating source for cell {cell_id}")
         return await NotebookActions(get_manager(ctx)).cell_source_set_by_id(
-            cell_id=cell_id, source=source, notebook_path=notebook_path
+            cell_id=cell_id,
+            source=source,
+            notebook_path=notebook_path,
+            expected_source=expected_source,
         )
 
     @mcp.tool(
