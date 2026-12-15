@@ -419,26 +419,14 @@ async def test_notebook_cell_source_by_id(mock_ctx):
 
 @pytest.mark.asyncio
 async def test_notebook_cell_source_set_by_id(mock_ctx):
-    """Test notebook_cell_source_set_by_id resolves then updates the cell."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        return_value=6
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.set_cell_source = AsyncMock()
-
+    doc = mock_ctx.request_context.lifespan_context.session.doc
+    doc.set_cell_source_by_id = AsyncMock(return_value=6)
     server = FastMCP("test")
     register_notebook_tools(server)
-
     tool = server._tool_manager._tools["notebook_cell_source_set_by_id"]
     result = await tool.fn(cell_id="cell-6", source="x = 42", ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["cell_index"] == 6
-    assert result["source"] == "x = 42"
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index.assert_awaited_once_with(
-        "cell-6"
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.set_cell_source.assert_awaited_once_with(
-        6, "x = 42"
-    )
+    assert result == {"ok": True, "cell_id": "cell-6", "cell_index": 6, "source": "x = 42"}
+    doc.set_cell_source_by_id.assert_awaited_once_with("cell-6", "x = 42")
 
 
 @pytest.mark.asyncio
@@ -457,102 +445,38 @@ async def test_notebook_cell_count(mock_ctx):
 
 @pytest.mark.asyncio
 async def test_notebook_cell_delete_by_id(mock_ctx):
-    """Test notebook_cell_delete_by_id resolves then deletes the cell."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        return_value=3
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.delete_cell = AsyncMock()
-
+    doc = mock_ctx.request_context.lifespan_context.session.doc
+    doc.delete_cell_by_id = AsyncMock(return_value=3)
     server = FastMCP("test")
     register_notebook_tools(server)
-
     tool = server._tool_manager._tools["notebook_cell_delete_by_id"]
     result = await tool.fn(cell_id="cell-3", ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["deleted_index"] == 3
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index.assert_awaited_once_with(
-        "cell-3"
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.delete_cell.assert_awaited_once_with(3)
+    assert result["ok"] and result["deleted_index"] == 3
+    doc.delete_cell_by_id.assert_awaited_once_with("cell-3")
 
 
 @pytest.mark.asyncio
-async def test_notebook_cell_move(mock_ctx):
-    """Test notebook_cell_move uses stable IDs for the source cell."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        return_value=4
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell = AsyncMock()
-
-    server = FastMCP("test")
-    register_notebook_tools(server)
-
-    tool = server._tool_manager._tools["notebook_cell_move"]
-    result = await tool.fn(cell_id="cell-4", to_index=1, ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["from_index"] == 4
-    assert result["to_index"] == 1
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index.assert_awaited_once_with(
-        "cell-4"
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell.assert_awaited_once_with(4, 1)
-
-
-@pytest.mark.asyncio
-async def test_notebook_cell_move_before_adjusts_target_index(mock_ctx):
-    """Test notebook_cell_move_before accounts for index shift after removal."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        side_effect=[1, 4]
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell = AsyncMock()
-
-    server = FastMCP("test")
-    register_notebook_tools(server)
-
-    tool = server._tool_manager._tools["notebook_cell_move_before"]
-    result = await tool.fn(cell_id="cell-1", before_cell_id="cell-4", ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["from_index"] == 1
-    assert result["to_index"] == 3
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell.assert_awaited_once_with(1, 3)
-
-
-@pytest.mark.asyncio
-async def test_notebook_cell_move_after_adjusts_target_index(mock_ctx):
-    """Test notebook_cell_move_after accounts for source cells below the anchor."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        side_effect=[5, 2]
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell = AsyncMock()
-
-    server = FastMCP("test")
-    register_notebook_tools(server)
-
-    tool = server._tool_manager._tools["notebook_cell_move_after"]
-    result = await tool.fn(cell_id="cell-5", after_cell_id="cell-2", ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["from_index"] == 5
-    assert result["to_index"] == 3
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell.assert_awaited_once_with(5, 3)
-
-
-@pytest.mark.asyncio
-async def test_notebook_cell_move_before_same_cell_is_noop(mock_ctx):
-    """Test move-before on the same cell ID avoids unnecessary document writes."""
-    mock_ctx.request_context.lifespan_context.session.doc.resolve_cell_index = AsyncMock(
-        side_effect=[2, 2]
-    )
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell = AsyncMock()
-
-    server = FastMCP("test")
-    register_notebook_tools(server)
-
-    tool = server._tool_manager._tools["notebook_cell_move_before"]
-    result = await tool.fn(cell_id="cell-2", before_cell_id="cell-2", ctx=mock_ctx)
-    assert result["ok"] is True
-    assert result["from_index"] == 2
-    assert result["to_index"] == 2
-    mock_ctx.request_context.lifespan_context.session.doc.move_cell.assert_not_awaited()
+@pytest.mark.parametrize(
+    "tool_name, destination, indices",
+    [
+        ("move", {"to_index": 1}, (4, 1)),
+        ("move_before", {"before_cell_id": "b"}, (1, 3)),
+        ("move_after", {"after_cell_id": "b"}, (5, 3)),
+        ("move_before", {"before_cell_id": "a"}, (2, 2)),
+    ],
+)
+async def test_move_uses_one_identity_based_mutation(
+    mock_ctx, mcp_server, tool_name, destination, indices
+):
+    doc = mock_ctx.request_context.lifespan_context.session.doc
+    doc.move_cell_by_id = AsyncMock(return_value=indices)
+    tool = mcp_server._tool_manager._tools["notebook_cell_" + tool_name]
+    result = await tool.fn(cell_id="a", ctx=mock_ctx, **destination)
+    assert result["ok"] and (result["from_index"], result["to_index"]) == indices
+    if "to_index" in destination:
+        doc.move_cell_by_id.assert_awaited_once_with("a", 1)
+    else:
+        doc.move_cell_by_id.assert_awaited_once_with("a", **destination)
 
 
 @pytest.mark.asyncio

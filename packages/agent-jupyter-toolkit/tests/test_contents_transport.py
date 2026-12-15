@@ -167,3 +167,18 @@ async def test_buffer_commit_uses_revision_from_its_loaded_snapshot():
 
     with pytest.raises(RuntimeError, match="modified externally"):
         await buffer.commit()
+
+
+async def test_mutations_resolve_ids_on_one_snapshot():
+    doc = FakeContentsTransport()
+    await doc.start()
+    ids = [(await doc.append_code_cell_with_id(s))[1] for s in "abcd"]
+    a, b, c, d = ids
+    assert await doc.move_cell_by_id(a, before_cell_id=d) == (0, 2)
+    assert await doc.move_cell_by_id(d, after_cell_id=b) == (3, 1)
+    assert await doc.move_cell_by_id(c, before_cell_id=c) == (2, 2)
+    assert await doc.delete_cell_by_id(c) == 2
+    assert await doc.set_cell_source_by_id(a, "updated") == 2
+    assert [c["source"] for c in (await doc.fetch())["cells"]] == ["b", "d", "updated"]
+    with pytest.raises(ValueError, match="one move destination"):
+        await doc.move_cell_by_id(a, 0, before_cell_id=b)

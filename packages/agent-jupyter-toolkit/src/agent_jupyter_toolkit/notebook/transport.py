@@ -371,6 +371,21 @@ class NotebookDocumentTransport(Protocol):
 
     # ---------- cell addressing by ID ----------
 
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        """Delete the identified cell and return its previous position."""
+        raise NotImplementedError("This transport does not support deletion by ID")
+
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Move relative to one position or anchor in a single document mutation."""
+        raise NotImplementedError("This transport does not support moves by ID")
+
     async def resolve_cell_index(self, cell_id: str) -> int:
         """
         Return the zero-based index of the cell whose ``id`` matches *cell_id*.

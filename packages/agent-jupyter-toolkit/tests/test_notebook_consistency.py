@@ -161,6 +161,10 @@ async def test_collaborative_move_preserves_shared_cell_types(monkeypatch):
     assert [cell["source"] for cell in moved["cells"]] == ["b = 2", "c = 3", "a = 1"]
     assert all(isinstance(notebook.ycells[index], pycrdt.Map) for index in range(3))
     assert (await transport.get_cell(2))["source"] == "a = 1"
+    b, c, a = [cell["id"] for cell in moved["cells"]]
+    assert await transport.move_cell_by_id(a, before_cell_id=b) == (2, 0)
+    assert await transport.delete_cell_by_id(c) == 2
+    assert (await transport.get_cell(0))["id"] == a
 
 
 async def test_collaborative_output_update_preserves_concurrent_source_edit(monkeypatch):

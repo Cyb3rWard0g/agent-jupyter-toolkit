@@ -22,6 +22,7 @@ from typing import Any
 import nbformat
 from nbformat.notebooknode import NotebookNode
 
+from ..cells import CellMove, cell_index
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
 from ..utils import validate_notebook
@@ -441,18 +442,20 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         return matched_index
 
     async def delete_cell(self, index: int) -> None:
-        """
-        Delete the cell at `index`.
-        Raises IndexError if out of range.
-        """
+        await self._delete_cell(index)
+
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        return await self._delete_cell(cell_id)
+
+    async def _delete_cell(self, target: int | str) -> int:
         async with self._lock:
             nb = self._load_nb()
-            if index < 0 or index >= len(nb.cells):
-                raise IndexError(f"delete_cell: index {index} out of range 0..{len(nb.cells) - 1}")
+            index = cell_index(nb.cells, target)
             del nb.cells[index]
             await self._queue_write(nb)
         for cb in self._on_change:
             cb({"op": "cells-mutated", "kind": "delete", "index": index})
+        return index
 
     # ---------- cell addressing by ID ----------
 
@@ -538,23 +541,24 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
     # ---------- cell reordering ----------
 
     async def move_cell(self, from_index: int, to_index: int) -> None:
-        """Move the cell at *from_index* to *to_index*.
+        await self._move_cell(CellMove(from_index, to_index))
 
-        The cell is removed from its current position and re-inserted so that
-        it occupies *to_index* in the resulting list.
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await self._move_cell(CellMove(cell_id, to_index, before_cell_id, after_cell_id))
 
-        Raises:
-            IndexError: if either index is out of range ``[0..len-1]``.
-        """
+    async def _move_cell(self, operation: CellMove) -> tuple[int, int]:
         async with self._lock:
             nb = self._load_nb()
-            n = len(nb.cells)
-            if from_index < 0 or from_index >= n:
-                raise IndexError(f"move_cell: from_index {from_index} out of range 0..{n - 1}")
-            if to_index < 0 or to_index >= n:
-                raise IndexError(f"move_cell: to_index {to_index} out of range 0..{n - 1}")
+            from_index, to_index = operation.indices(nb.cells)
             if from_index == to_index:
-                return
+                return from_index, to_index
             cell = nb.cells.pop(from_index)
             nb.cells.insert(to_index, cell)
             await self._queue_write(nb)
@@ -568,6 +572,8 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
                     "to": to_index,
                 }
             )
+
+        return from_index, to_index
 
     def on_change(self, cb: Callable[[dict[str, Any]], None]) -> None:
         """

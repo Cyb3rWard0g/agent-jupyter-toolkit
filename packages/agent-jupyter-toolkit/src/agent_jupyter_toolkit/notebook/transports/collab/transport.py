@@ -28,6 +28,7 @@ import aiohttp
 import pycrdt
 from jupyter_ydoc import YNotebook
 
+from ...cells import CellMove, cell_index
 from ...transport import NotebookDocumentTransport
 from ...types import CellDeletedError, CellSourceChangedError
 from ...utils import create_notebook_via_contents_api
@@ -851,27 +852,22 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         self._notify({"op": "cells-mutated", "kind": "insert_markdown", "index": index})
 
     async def delete_cell(self, index: int) -> None:
-        """Delete cell at index."""
+        await self._delete_cell(index)
+
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        return await self._delete_cell(cell_id)
+
+    async def _delete_cell(self, target: int | str) -> int:
         await self._ensure_root()
         async with self._op_lock:
-            doc = self._doc
-            assert doc is not None
-            assert self._ynb is not None, "YNotebook should always be initialized"
-            for _ in range(3):
-                with doc.transaction():
-                    cells = self._ynb.ycells
-                    if isinstance(cells, pycrdt.Array) and 0 <= index < len(cells):
-                        del cells[index]
-                        break
-                await asyncio.sleep(0.05)
-            else:
-                with doc.transaction():
-                    current_len = self._ynb.cell_number
-                raise IndexError(f"delete_cell: index {index} out of range 0..{current_len - 1}")
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
+                cells = self._ynb.ycells
+                index = cell_index(cells, target)
+                del cells[index]
             await self._broadcast_update()
         self._notify({"op": "cells-mutated", "kind": "delete", "index": index})
-
-    # ---------- cell addressing by ID ----------
+        return index
 
     async def resolve_cell_index(self, cell_id: str) -> int:
         """Return the zero-based index of the cell matching *cell_id*.
@@ -913,44 +909,44 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
     # ---------- cell reordering ----------
 
     async def move_cell(self, from_index: int, to_index: int) -> None:
-        """Move the cell at *from_index* to *to_index* inside the CRDT.
+        await self._move_cell(CellMove(from_index, to_index))
 
-        The move is performed within a single Yjs transaction so
-        collaborators see an atomic reorder rather than a delete + insert.
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await self._move_cell(CellMove(cell_id, to_index, before_cell_id, after_cell_id))
 
-        Raises:
-            IndexError: if either index is out of range ``[0..len-1]``.
-        """
+    async def _move_cell(self, operation: CellMove) -> tuple[int, int]:
         await self._ensure_root()
         async with self._op_lock:
-            doc = self._doc
-            assert doc is not None
-            assert self._ynb is not None, "YNotebook should always be initialized"
-            with doc.transaction():
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
                 cells = self._ynb.ycells
-                n = len(cells) if isinstance(cells, pycrdt.Array) else 0
-                if from_index < 0 or from_index >= n:
-                    raise IndexError(f"move_cell: from_index {from_index} out of range 0..{n - 1}")
-                if to_index < 0 or to_index >= n:
-                    raise IndexError(f"move_cell: to_index {to_index} out of range 0..{n - 1}")
-                if from_index != to_index:
-                    move = getattr(cells, "move", None)
-                    if callable(move) and from_index > to_index:
-                        move(from_index, to_index)
-                    elif callable(move):
-                        current = from_index
-                        while current < to_index:
-                            move(current + 1, current)
-                            current += 1
-                    else:
-                        current_cell = cells[from_index]
-                        plain_cell = (
-                            current_cell.to_py()
-                            if hasattr(current_cell, "to_py")
-                            else dict(current_cell)
-                        )
-                        del cells[from_index]
-                        cells.insert(to_index, self._ynb.create_ycell(plain_cell))
+                from_index, to_index = operation.indices(cells)
+                if from_index == to_index:
+                    return from_index, to_index
+                move = getattr(cells, "move", None)
+                if callable(move) and from_index > to_index:
+                    move(from_index, to_index)
+                elif callable(move):
+                    current = from_index
+                    while current < to_index:
+                        move(current + 1, current)
+                        current += 1
+                else:
+                    current_cell = cells[from_index]
+                    plain_cell = (
+                        current_cell.to_py()
+                        if hasattr(current_cell, "to_py")
+                        else dict(current_cell)
+                    )
+                    del cells[from_index]
+                    cells.insert(to_index, self._ynb.create_ycell(plain_cell))
             await self._broadcast_update()
         self._notify(
             {
@@ -961,6 +957,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                 "to": to_index,
             }
         )
+
+        return from_index, to_index
 
     async def update_cell_outputs_by_id(
         self,

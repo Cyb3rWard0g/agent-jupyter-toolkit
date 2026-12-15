@@ -163,8 +163,7 @@ class NotebookActions:
         """Replace a cell's source using its stable ID without executing it."""
         session = self.workspace.get(notebook_path)
         try:
-            cell_index = await session.doc.resolve_cell_index(cell_id)
-            await session.doc.set_cell_source(cell_index, source)
+            cell_index = await session.doc.set_cell_source_by_id(cell_id, source)
             return {"ok": True, "cell_id": cell_id, "cell_index": cell_index, "source": source}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

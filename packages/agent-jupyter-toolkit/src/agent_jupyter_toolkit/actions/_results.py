@@ -100,21 +100,3 @@ async def enriched_code_result(session: Any, result: Any) -> dict[str, Any]:
     if payload.get("cell_id") is None:
         payload["cell_id"] = await cell_id_for_index(session, payload.get("cell_index"))
     return payload
-
-
-def move_before_index(from_index: int, anchor_index: int) -> int:
-    """Return the final target index for a move-before operation."""
-    if from_index == anchor_index:
-        return from_index
-    if from_index < anchor_index:
-        return anchor_index - 1
-    return anchor_index
-
-
-def move_after_index(from_index: int, anchor_index: int) -> int:
-    """Return the final target index for a move-after operation."""
-    if from_index == anchor_index:
-        return from_index
-    if from_index < anchor_index:
-        return anchor_index
-    return anchor_index + 1

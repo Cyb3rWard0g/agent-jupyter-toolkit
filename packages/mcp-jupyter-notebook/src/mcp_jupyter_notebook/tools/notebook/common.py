@@ -14,12 +14,6 @@ from agent_jupyter_toolkit.actions._results import (
     enriched_code_result as enriched_code_result,
 )
 from agent_jupyter_toolkit.actions._results import (
-    move_after_index as move_after_index,
-)
-from agent_jupyter_toolkit.actions._results import (
-    move_before_index as move_before_index,
-)
-from agent_jupyter_toolkit.actions._results import (
     normalize_source as normalize_source,
 )
 from agent_jupyter_toolkit.actions._results import (
