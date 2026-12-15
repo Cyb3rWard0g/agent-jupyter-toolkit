@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -580,3 +581,72 @@ async def test_close_reports_final_write_failure_after_kernel_shutdown(tmp_path,
         await session.stop()
     session.kernel.shutdown.assert_awaited_once()
     assert (await doc.get_cell(0))["source"] == "pending"
+
+
+async def test_old_minor_migrates_on_first_write_and_reuses_ids(tmp_path):
+    path = tmp_path / "older.ipynb"
+    node = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("old")])
+    node.nbformat_minor = 4
+    del node.cells[0]["id"]
+    nbformat.write(node, path)
+    before = path.read_bytes()
+    doc = LocalFileDocumentTransport(str(path))
+    assert "id" not in (await doc.fetch())["cells"][0]
+    assert before == path.read_bytes()
+    _, added = await doc.append_code_cell_with_id("new")
+    saved = await doc.fetch()
+    assert saved["nbformat_minor"] >= 5
+    first, second = (cell["id"] for cell in saved["cells"])
+    assert added == second != first
+    await doc.set_cell_source_by_id(first, "edited")
+    assert (await doc.get_cell(0))["id"] == first
+
+
+async def test_missing_v45_id_is_never_repaired_during_read(tmp_path):
+    path = tmp_path / "malformed.ipynb"
+    node = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("old")])
+    del node.cells[0]["id"]
+    path.write_text(json.dumps(node))
+    doc = LocalFileDocumentTransport(str(path))
+    with pytest.raises(NotebookValidationError):
+        await doc.fetch()
+    with pytest.raises(NotebookValidationError):
+        await doc.append_code_cell("new")
+    assert json.loads(path.read_text()) == node
+
+
+async def test_fetched_mime_bundles_preserve_json_arrays_and_join_text(tmp_path):
+    path = tmp_path / "mime.ipynb"
+    data = {
+        "text/plain": ["a\n", "b"],
+        "application/json": ["a", "b"],
+        "application/vnd.test+json": ["c", "d"],
+    }
+    code = nbformat.v4.new_code_cell(
+        "display(x)", outputs=[nbformat.v4.new_output("display_data", data=data)]
+    )
+    markdown = nbformat.v4.new_markdown_cell("attachment", attachments={"example": data})
+    path.write_text(json.dumps(nbformat.v4.new_notebook(cells=[code, markdown])))
+    doc = LocalFileDocumentTransport(str(path))
+    cells = (await doc.fetch())["cells"]
+    assert cells[0] == await doc.get_cell(0)
+    expected = {**data, "text/plain": "a\nb"}
+    assert cells[0]["outputs"][0]["data"] == expected
+    assert cells[1]["attachments"]["example"] == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "content"),
+    [
+        ("stream", {"name": "stdout", "text": "sample\n"}),
+        ("display_data", {"data": {"text/plain": "display"}, "metadata": {"size": 2}}),
+        (
+            "execute_result",
+            {"data": {"application/json": [1, 2]}, "metadata": {}, "execution_count": 2},
+        ),
+        ("error", {"ename": "ValueError", "evalue": "message", "traceback": ["line"]}),
+    ],
+)
+async def test_basic_iopub_output_matches_nbformat(kind, content):
+    msg = {"header": {"msg_type": kind}, "content": content}
+    assert fold_iopub_events([msg]).outputs == [nbformat.v4.output_from_msg(msg)]

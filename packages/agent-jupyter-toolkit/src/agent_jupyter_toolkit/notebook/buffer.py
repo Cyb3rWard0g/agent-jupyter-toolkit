@@ -17,6 +17,7 @@ import nbformat
 
 from .cells import create_code_cell, create_markdown_cell
 from .transport import NotebookDocumentTransport
+from .utils import prepare_notebook_write
 
 
 class NotebookBuffer(MutableSequence):
@@ -45,6 +46,10 @@ class NotebookBuffer(MutableSequence):
         if not self.dirty:
             return
         # Freeze this commit so edits made during an awaited save stay pending.
+        if self.nbformat_minor < 5:
+            upgraded = nbformat.from_dict(deepcopy(self._doc))
+            prepare_notebook_write(upgraded)
+            self._doc = dict(upgraded)
         candidate = deepcopy(self._doc)
         save_snapshot = getattr(self._transport, "save_snapshot", None)
         if callable(save_snapshot):

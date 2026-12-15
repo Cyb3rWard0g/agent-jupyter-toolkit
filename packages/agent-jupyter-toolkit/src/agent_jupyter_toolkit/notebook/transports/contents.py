@@ -23,7 +23,7 @@ import nbformat
 from ..cells import CellMove, cell_index
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
-from ..utils import create_notebook_via_contents_api, validate_notebook
+from ..utils import create_notebook_via_contents_api, prepare_notebook_write, read_v4
 
 log = logging.getLogger(__name__)
 
@@ -199,7 +199,13 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         content = model.get("content") or {}
         if not isinstance(content, dict):
             raise RuntimeError(f"Contents GET returned unexpected content for {self._path}")
-        return _normalize_multiline(content)
+        node = read_v4(content)
+        # A Contents response may include per-cell UI trust flags. nbformat
+        # intentionally strips these on disk. Preserve them for inspection only.
+        for raw, cell in zip(content["cells"], node.cells, strict=True):
+            if "trusted" in raw["metadata"]:
+                cell.metadata.trusted = raw["metadata"]["trusted"]
+        return json.loads(json.dumps(node))
 
     async def get_cell(self, index: int) -> dict[str, Any]:
         """Return the cell at *index* via the Contents API.
@@ -246,9 +252,9 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
 
     async def _save(self, content: dict[str, Any], *, expected_revision: str | None) -> None:
         assert self._session is not None, "Call start() first"
-        candidate = nbformat.from_dict(content)
-        validate_notebook(candidate)
-        content = json.loads(nbformat.writes(candidate, version=4))
+        candidate = nbformat.v4.to_notebook(content)
+        prepare_notebook_write(candidate)
+        content = json.loads(nbformat.v4.writes(candidate, split_lines=False))
         await self._check_stale(expected_revision=expected_revision)
         url = f"{self._base}/api/contents/{quote(self._path)}"
         body = {"type": "notebook", "format": "json", "content": content}
@@ -718,18 +724,3 @@ def _validate_tags(tags: list[str]) -> None:
     """Ensure tags is a list of strings (raise TypeError otherwise)."""
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise TypeError("tags must be a list of strings")
-
-
-def _normalize_multiline(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    source = value.get("source")
-    if isinstance(source, list):
-        value["source"] = "".join(str(part) for part in source)
-    if value.get("output_type") == "stream" and isinstance(value.get("text"), list):
-        value["text"] = "".join(str(part) for part in value["text"])
-    for cell in value.get("cells", []) if isinstance(value.get("cells"), list) else []:
-        _normalize_multiline(cell)
-    for output in value.get("outputs", []) if isinstance(value.get("outputs"), list) else []:
-        _normalize_multiline(output)
-    return value

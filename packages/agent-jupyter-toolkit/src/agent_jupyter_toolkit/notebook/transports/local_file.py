@@ -26,7 +26,7 @@ from ..cells import CellMove, cell_index
 from ..config import local_notebook_path
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
-from ..utils import validate_notebook
+from ..utils import prepare_notebook_write, read_local_notebook, validate_notebook
 
 log = logging.getLogger(__name__)
 
@@ -138,14 +138,9 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         """
         Read and return the notebook as a plain nbformat-like dict.
 
-        Notes:
-            nbformat.read(..., as_version=4) returns a NotebookNode (dict-like).
-            We JSON round-trip to convert nested NotebookNodes into plain dict/list
-            so callers (and other transports) see a consistent JSON-serializable shape.
         """
         async with self._lock:
-            nb = self._load_nb()  # NotebookNode
-            return _plain_notebook(nb)
+            return json.loads(nbformat.v4.writes(self._load_nb(), split_lines=False))
 
     async def get_cell(self, index: int) -> dict[str, Any]:
         """Return the cell at *index* as a plain dict.
@@ -159,7 +154,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             nb = self._load_nb()
             if index < 0 or index >= len(nb.cells):
                 raise IndexError(f"get_cell: index {index} out of range 0..{len(nb.cells) - 1}")
-            return _normalize_multiline(json.loads(json.dumps(dict(nb.cells[index]))))
+            return json.loads(json.dumps(nb.cells[index]))
 
     async def cell_count(self) -> int:
         """Return the number of cells in the notebook."""
@@ -181,7 +176,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         """
         Overwrite the notebook with the provided nbformat-like dict.
         """
-        nb = nbformat.from_dict(content)
+        nb = nbformat.v4.to_notebook(deepcopy(content))
         async with self._lock:
             await self._queue_write(nb)
         for cb in self._on_change:
@@ -587,7 +582,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
     def _read_nb(self) -> NotebookNode:
         """Centralized reader (nbformat v4)."""
         local_notebook_path(self._path)
-        return nbformat.read(self._path, as_version=4)
+        return read_local_notebook(self._path)
 
     def _load_nb(self) -> NotebookNode:
         """Return the working notebook (dirty buffer wins)."""
@@ -595,7 +590,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     async def _queue_write(self, nb: NotebookNode) -> None:
         """Persist immediately or debounce writes based on autosave_delay."""
-        validate_notebook(nb)
+        prepare_notebook_write(nb)
         if self._autosave_delay is None:
             self._atomic_write(nb)
             return
@@ -680,22 +675,3 @@ def _set_outputs(
         for output in outputs
     ]
     cell["execution_count"] = execution_count
-
-
-def _normalize_multiline(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    source = value.get("source")
-    if isinstance(source, list):
-        value["source"] = "".join(str(part) for part in source)
-    if value.get("output_type") == "stream" and isinstance(value.get("text"), list):
-        value["text"] = "".join(str(part) for part in value["text"])
-    for cell in value.get("cells", []) if isinstance(value.get("cells"), list) else []:
-        _normalize_multiline(cell)
-    for output in value.get("outputs", []) if isinstance(value.get("outputs"), list) else []:
-        _normalize_multiline(output)
-    return value
-
-
-def _plain_notebook(nb: NotebookNode) -> dict[str, Any]:
-    return _normalize_multiline(json.loads(nbformat.writes(nb, version=4)))

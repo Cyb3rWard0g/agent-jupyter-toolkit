@@ -194,3 +194,37 @@ async def test_snapshot_never_recreates_a_renamed_notebook():
     with pytest.raises(RuntimeError, match="deleted or renamed"):
         await buf.commit()
     assert buf.dirty and not doc._exists
+
+
+async def test_contents_migrates_older_minor_once_and_joins_rich_text():
+    doc = FakeContentsTransport(
+        cells=[
+            {
+                "cell_type": "code",
+                "metadata": {"trusted": True},
+                "source": ["one\n", "two"],
+                "execution_count": 1,
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {"text/plain": ["a\n", "b"], "application/json": ["a", "b"]},
+                    }
+                ],
+            }
+        ]
+    )
+    doc._content["nbformat_minor"] = 4
+    await doc.start()
+    buf = NotebookBuffer(doc)
+    await buf.load()
+    assert buf[0]["metadata"]["trusted"]
+    assert buf[0]["outputs"][0]["data"] == {"text/plain": "a\nb", "application/json": ["a", "b"]}
+    buf.append_code_cell("three")
+    await buf.commit()
+    ids = [cell["id"] for cell in buf]
+    assert [cell["id"] for cell in doc._content["cells"]] == ids
+    buf.metadata["title"] = "revised"
+    await buf.commit()
+    assert [cell["id"] for cell in doc._content["cells"]] == ids
+    await doc.stop()

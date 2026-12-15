@@ -7,13 +7,13 @@ from typing import Any
 
 import nbformat
 
-from .utils import validate_notebook
+from .utils import read_v4, validate_notebook
 
 
 async def execute_notebook_batch(
     notebook: dict[str, Any],
     *,
-    kernel_name: str = "python3",
+    kernel_name: str | None = "python3",
     timeout: int | None = 120,
     allow_errors: bool = False,
     cwd: str | None = None,
@@ -21,6 +21,7 @@ async def execute_notebook_batch(
     """Execute a copied notebook with a dedicated nbclient-owned kernel.
 
     ``timeout`` is an integer number of seconds per cell, as required by nbclient.
+    Pass kernel_name=None only for trusted input to select its embedded kernelspec.
     """
     try:
         from nbclient import NotebookClient
@@ -29,13 +30,12 @@ async def execute_notebook_batch(
             "Batch execution requires the 'agent-jupyter-toolkit[batch]' extra"
         ) from exc
 
-    node = nbformat.from_dict(json.loads(json.dumps(notebook)))
-    validate_notebook(node)
-    options = {
-        "kernel_name": kernel_name,
-        "timeout": timeout,
-        "allow_errors": allow_errors,
-    }
+    node = read_v4(notebook)
+    options: dict[str, Any] = {"timeout": timeout, "allow_errors": allow_errors}
+    if kernel_name is not None:
+        if not kernel_name.strip():
+            raise ValueError("Pass a kernel name or None to use the embedded kernelspec")
+        options["kernel_name"] = kernel_name
     if cwd:
         options["resources"] = {"metadata": {"path": cwd}}
     client = NotebookClient(node, **options)
