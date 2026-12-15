@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..kernel.types import validate_transport_encryption
-from ._workspace_files import create_workspace_file_backend
+from ._workspace_files import create_workspace_file_backend, server_delete_path
+from .config import local_notebook_path
 from .datasets import NotebookDatasets
 
 if TYPE_CHECKING:
@@ -248,7 +249,11 @@ class NotebookWorkspace:
         RuntimeError
             If the file exists but deletion fails.
         """
-        path = self._session_key(path)
+        path = (
+            str(local_notebook_path(path, deleting=True))
+            if self._config.mode == "local"
+            else server_delete_path(path)
+        )
         async with self._registry_lock:
             if self._shutting_down:
                 raise RuntimeError(
@@ -431,7 +436,7 @@ class NotebookWorkspace:
     def _session_key(self, path: str) -> str:
         """Return the canonical registry key used for a notebook path."""
         if self._config.mode == "local":
-            return str(Path(path).expanduser().resolve())
+            return str(local_notebook_path(path))
         return path.strip("/")
 
     async def _open_new_session(self, path: str) -> NotebookSession:
@@ -473,6 +478,10 @@ class NotebookWorkspace:
     async def _delete_path(self, path: str) -> bool:
         """Close and delete a path while preventing it from being reopened."""
         try:
+            # Refuse invalid targets before stopping a live kernel. The backend
+            # rechecks the file after the potentially long shutdown.
+            if path in self._sessions or path in self._opening:
+                await self._file_backend.validate_delete(path)
             await self.close(path)
             return await self._file_backend.delete_notebook(path)
         finally:

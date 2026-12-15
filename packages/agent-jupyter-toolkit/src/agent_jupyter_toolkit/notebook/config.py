@@ -13,6 +13,8 @@ def _parse_allowlist(env_var: str = "JAT_NOTEBOOK_ALLOWLIST") -> tuple[Path, ...
         return (Path.cwd().resolve(),)
     paths: list[Path] = []
     for frag in raw.split(","):
+        if not frag.strip():
+            continue
         p = Path(frag.strip()).expanduser().resolve()
         if p.exists():
             paths.append(p)
@@ -23,6 +25,22 @@ def _parse_allowlist(env_var: str = "JAT_NOTEBOOK_ALLOWLIST") -> tuple[Path, ...
                 logging.warning(f"Allowlist parent directory does not exist: {parent}")
             paths.append(p)
     return tuple(paths) if paths else (Path.cwd().resolve(),)
+
+
+def local_notebook_path(path: str | Path, *, deleting: bool = False) -> Path:
+    """Apply explicit workspace roots and confine deletion to the CWD by default."""
+    requested = Path(path).expanduser()
+    if deleting:
+        # Resolve only the parent. Following the final component can unlink its target.
+        resolved = requested.parent.resolve() / requested.name
+        if resolved.is_symlink() or resolved.suffix.lower() != ".ipynb":
+            raise ValueError("Deletion requires a non-symlink .ipynb path")
+    else:
+        resolved = requested.resolve()
+    if deleting or os.getenv("JAT_NOTEBOOK_ALLOWLIST", "").strip():
+        if not any(resolved.is_relative_to(root) for root in _parse_allowlist()):
+            raise PermissionError(f"Path outside JAT_NOTEBOOK_ALLOWLIST: {resolved}")
+    return resolved
 
 
 def _parse_timeout(env_var: str = "JAT_NOTEBOOK_TIMEOUT", default: int = 20) -> int:

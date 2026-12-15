@@ -23,6 +23,7 @@ import nbformat
 from nbformat.notebooknode import NotebookNode
 
 from ..cells import CellMove, cell_index
+from ..config import local_notebook_path
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
 from ..utils import validate_notebook
@@ -99,7 +100,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             transport = LocalFileDocumentTransport("./notebooks/analysis.ipynb")
             ```
         """
-        self._path = Path(path)
+        self._path = local_notebook_path(path)
         self._autosave_delay = autosave_delay if autosave_delay and autosave_delay > 0 else None
         self._on_change: list[Callable[[dict[str, Any]], None]] = []
         self._dirty_nb: NotebookNode | None = None
@@ -117,6 +118,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         Idempotent.
         """
         async with self._lock:
+            local_notebook_path(self._path)
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if not self._path.exists():
                 log.info("Creating new notebook at %s", self._path)
@@ -584,6 +586,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     def _read_nb(self) -> NotebookNode:
         """Centralized reader (nbformat v4)."""
+        local_notebook_path(self._path)
         return nbformat.read(self._path, as_version=4)
 
     def _load_nb(self) -> NotebookNode:
@@ -637,6 +640,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             - write to a temporary file in the same directory
             - replace the target path in a single operation
         """
+        local_notebook_path(self._path)
         validate_notebook(nb)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp_name: str | None = None
