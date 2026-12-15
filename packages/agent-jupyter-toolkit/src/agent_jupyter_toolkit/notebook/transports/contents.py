@@ -663,6 +663,8 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         """
         model = await self._fetch_metadata(allow_missing=True)
         if model is None:
+            if expected_revision is not None or self._has_freshness_baseline:
+                raise RuntimeError(f"Notebook {self._path!r} was deleted or renamed externally")
             return
         server_ts = model.get("last_modified")
         if not self._has_freshness_baseline:

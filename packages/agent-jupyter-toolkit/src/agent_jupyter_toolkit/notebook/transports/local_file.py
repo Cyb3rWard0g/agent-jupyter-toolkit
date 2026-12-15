@@ -593,11 +593,11 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
     async def _queue_write(self, nb: NotebookNode) -> None:
         """Persist immediately or debounce writes based on autosave_delay."""
         validate_notebook(nb)
-        self._dirty_nb = nb
         if self._autosave_delay is None:
             self._atomic_write(nb)
-            self._dirty_nb = None
             return
+
+        self._dirty_nb = nb
 
         if self._pending_write and not self._pending_write.done():
             self._pending_write.cancel()
@@ -611,8 +611,13 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         nb = self._dirty_nb
         if nb is None:
             return
-        self._atomic_write(nb)
-        self._dirty_nb = None
+        try:
+            self._atomic_write(nb)
+        except Exception:
+            # The next edit or stop() retries this snapshot and reports persistent errors.
+            log.exception("Background notebook save failed for %s", self._path)
+        else:
+            self._dirty_nb = None
 
     async def _flush_pending_write(self) -> None:
         if self._pending_write and not self._pending_write.done():

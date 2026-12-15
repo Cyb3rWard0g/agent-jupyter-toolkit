@@ -30,7 +30,13 @@ async def test_two_collaboration_clients_converge():
     try:
         assert first.selected_transport == "collaboration"
         assert second.selected_transport == "collaboration"
-        await first.append_markdown_cell("# converged")
+        from agent_jupyter_toolkit.notebook import NotebookBuffer
+
+        staged = NotebookBuffer(first)
+        await staged.load()
+        staged.append_markdown_cell("# converged")
+        await staged.commit()
+        assert not staged.dirty
 
         for _attempt in range(30):
             cells = (await second.fetch()).get("cells", [])

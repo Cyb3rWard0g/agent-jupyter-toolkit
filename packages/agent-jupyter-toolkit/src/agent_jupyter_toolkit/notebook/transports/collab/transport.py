@@ -18,6 +18,7 @@ Note: This transport requires a Jupyter server with collaboration features enabl
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -31,11 +32,12 @@ from jupyter_ydoc import YNotebook
 from ...cells import CellMove, cell_index
 from ...transport import NotebookDocumentTransport
 from ...types import CellDeletedError, CellSourceChangedError
-from ...utils import create_notebook_via_contents_api
+from ...utils import create_notebook_via_contents_api, validate_notebook
 from .protocol import hex_preview, looks_like_yws, safe_handle_sync_message
 from .yutils import (
     make_code_cell_dict,
     make_md_cell_dict,
+    replace_outputs,
     validate_tags,
     ytext_to_str,
 )
@@ -136,6 +138,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
             raise ValueError("max_message_bytes must be positive")
         self._max_message_bytes = max_message_bytes
         self._message_error: str | None = None
+        self.last_modified: str | None = None
         self._headers = headers or {}
         self._http_headers: dict[str, str] = {
             "Accept": "application/json",
@@ -480,11 +483,53 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         assert self._ynb is not None, "YNotebook should always be initialized"
 
         with doc.transaction():
-            # exact nbformat-like dict from jupyter_ydoc
-            source = self._ynb.source
-            metadata = source.get("metadata") or {}
-            source["metadata"] = self._overlay_metadata_maps(metadata)
-            return source
+            snapshot = self._snapshot()
+            self.last_modified = self._revision(snapshot)
+            return snapshot
+
+    def _snapshot(self) -> dict[str, Any]:
+        assert self._ynb is not None
+        source = self._ynb.get(deduplicate=False)
+        source["metadata"] = self._overlay_metadata_maps(source.get("metadata") or {})
+        return source
+
+    @staticmethod
+    def _revision(snapshot: dict[str, Any]) -> str:
+        # A Yjs state vector alone can miss deletions.
+        return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+    async def save(self, content: dict[str, Any]) -> None:
+        raise NotImplementedError("Use NotebookBuffer or save_snapshot with a loaded revision")
+
+    async def save_snapshot(self, content: dict[str, Any], expected_revision: str | None) -> None:
+        """Apply a staged edit to the loaded revision using YNotebook's ID-aware diff."""
+        candidate = json.loads(json.dumps(content, allow_nan=False))
+        validate_notebook(candidate)
+        await self._ensure_root()
+        async with self._op_lock:
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
+                current = self._snapshot()
+                if not expected_revision or (
+                    current != candidate and self._revision(current) != expected_revision
+                ):
+                    raise RuntimeError(
+                        "Collaborative notebook changed since load. Reload before saving."
+                    )
+                if current != candidate:
+                    for key in current["metadata"]:
+                        if self._metadata_map_root_name(key) in self._doc.keys() and current[
+                            "metadata"
+                        ][key] != candidate["metadata"].get(key):
+                            raise ValueError(f"Use update_metadata_map for shared metadata {key!r}")
+                    self._ynb.set(candidate)
+                    if not candidate["cells"]:
+                        # YNotebook supplies a placeholder when loading an empty file.
+                        self._ynb.ycells.clear()
+                revision = self._revision(self._snapshot())
+            await self._broadcast_update()
+            self.last_modified = revision
+        self._notify({"op": "save"})
 
     async def get_metadata(self) -> dict[str, Any]:
         """Return an isolated copy of the shared notebook metadata."""
@@ -992,7 +1037,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                         raise CellSourceChangedError(
                             f"Cell {cell_id!r} source changed during execution"
                         )
-                    self._ynb._set_ycell_outputs(ycell, sanitized)
+                    replace_outputs(ycell, sanitized)
                     ycell["execution_count"] = execution_count
                     break
                 else:
@@ -1066,7 +1111,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                         sanitized = [dict(o) for o in (outputs or [])]
                     # Mutate only execution fields. Replacing the YMap would
                     # discard concurrent source or metadata edits.
-                    self._ynb._set_ycell_outputs(ycell, sanitized)
+                    replace_outputs(ycell, sanitized)
                     ycell["execution_count"] = execution_count
 
                 await self._broadcast_update()
@@ -1295,72 +1340,10 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
         doc = self._doc
         assert doc is not None
-        if self._cells is not None:
-            wslog.debug(
-                "_ensure_root: _cells already initialized, len=%d",
-                len(self._cells) if isinstance(self._cells, pycrdt.Array) else -1,
-            )
-            try:
-                cell_count = len(self._cells) if isinstance(self._cells, pycrdt.Array) else -1
-                for i in range(cell_count):
-                    cell = self._cells[i]
-                    get = (
-                        cell.get
-                        if hasattr(cell, "get")
-                        else (lambda k, cell=cell: cell.get(k) if isinstance(cell, dict) else None)
-                    )
-                    cell_type = get("cell_type")
-                    cell_id = get("id")
-                    cell_source = get("source")
-                    src_str = ytext_to_str(cell_source)
-                    src_preview = src_str.splitlines()[0] if src_str else ""
-                    wslog.debug(
-                        "_ensure_root: cell[%d] type=%s id=%s src=%.60s",
-                        i,
-                        cell_type,
-                        cell_id,
-                        src_preview,
-                    )
-            except Exception as e:
-                wslog.warning(
-                    "_ensure_root: error logging cells array (already initialized): %s",
-                    e,
-                )
-            return
-
-        with doc.transaction():
-            cells = self._resolve_cells_top()
-            self._root = None
-            self._cells = cells  # type: ignore[assignment]
-            try:
-                cell_count = len(cells) if isinstance(cells, pycrdt.Array) else -1
-                wslog.debug("_ensure_root: initialized cells array, len=%d", cell_count)
-                if cell_count > 0:
-                    for i in range(cell_count):
-                        cell = cells[i]
-                        get = (
-                            cell.get
-                            if hasattr(cell, "get")
-                            else (
-                                lambda k, cell=cell: cell.get(k) if isinstance(cell, dict) else None
-                            )
-                        )
-                        cell_type = get("cell_type")
-                        cell_id = get("id")
-                        cell_source = get("source")
-                        src_str = ytext_to_str(cell_source)
-                        src_preview = src_str.splitlines()[0] if src_str else ""
-                        wslog.debug(
-                            "_ensure_root: cell[%d] type=%s id=%s src=%.60s",
-                            i,
-                            cell_type,
-                            cell_id,
-                            src_preview,
-                        )
-                else:
-                    wslog.debug("_ensure_root: cells array is empty after initialization")
-            except Exception as e:
-                wslog.warning("_ensure_root: error logging cells array: %s", e)
+        if self._cells is None:
+            with doc.transaction():
+                self._cells = self._resolve_cells_top()
+                self._root = None
 
     async def _broadcast_update(self) -> None:
         """
@@ -1703,40 +1686,5 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         return ynb.ycells
 
     def _log_cells_snapshot(self, where: str) -> None:
-        """Debug helper: log first few cells."""
-        try:
-            if self._cells is None or not isinstance(self._cells, pycrdt.Array):
-                wslog.debug("%s: cells snapshot: <not ready>", where)
-                return
-            doc = self._doc
-            if not doc:
-                wslog.debug("%s: cells snapshot: <no doc>", where)
-                return
-            with doc.transaction():
-                n = len(self._cells)
-                wslog.debug("%s: cells snapshot len=%d", where, n)
-                for i in range(min(n, 4)):
-                    try:
-                        c = self._cells[i]
-                    except Exception:
-                        wslog.debug("%s: snapshot aborted (array changed at i=%d)", where, i)
-                        break
-                    get = (
-                        c.get
-                        if hasattr(c, "get")
-                        else (lambda k, c=c: c.get(k) if isinstance(c, dict) else None)
-                    )
-                    ct = get("cell_type")
-                    cid = get("id")
-                    src = get("source")
-                    s = ytext_to_str(src)
-                    wslog.debug(
-                        "%s: cell[%d] type=%s id=%s src=%.60s",
-                        where,
-                        i,
-                        ct,
-                        cid,
-                        (s or "").splitlines()[0] if s else "",
-                    )
-        except Exception as e:
-            wslog.debug("%s: snapshot logging failed: %s", where, e)
+        if wslog.isEnabledFor(logging.DEBUG) and self._cells is not None:
+            wslog.debug("%s: cells snapshot len=%d", where, len(self._cells))

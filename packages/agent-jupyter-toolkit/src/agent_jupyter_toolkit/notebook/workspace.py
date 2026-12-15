@@ -465,8 +465,6 @@ class NotebookWorkspace:
         log.info("Closing notebook session: %s", path)
         try:
             await session.stop()
-        except Exception as exc:
-            log.warning("Error stopping session for %s: %s", path, exc)
         finally:
             async with self._registry_lock:
                 if self._closing.get(path) is asyncio.current_task():

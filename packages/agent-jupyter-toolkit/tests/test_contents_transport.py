@@ -182,3 +182,15 @@ async def test_mutations_resolve_ids_on_one_snapshot():
     assert [c["source"] for c in (await doc.fetch())["cells"]] == ["b", "d", "updated"]
     with pytest.raises(ValueError, match="one move destination"):
         await doc.move_cell_by_id(a, 0, before_cell_id=b)
+
+
+async def test_snapshot_never_recreates_a_renamed_notebook():
+    doc = FakeContentsTransport()
+    await doc.start()
+    buf = NotebookBuffer(doc)
+    await buf.load()
+    buf.append_code_cell("staged")
+    doc._exists = False
+    with pytest.raises(RuntimeError, match="deleted or renamed"):
+        await buf.commit()
+    assert buf.dirty and not doc._exists

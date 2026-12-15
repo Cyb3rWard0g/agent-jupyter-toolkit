@@ -187,6 +187,22 @@ jobs:
   test-server-integration:
     uses: ./.github/workflows/server-integration.yml
 
+  test-collaboration-minimum:
+    name: Test minimum collaboration client dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Exercise the client without the server integration extra
+        run: |
+          uv venv
+          uv pip install -e './packages/agent-jupyter-toolkit[actions,local]' \
+            jupyter-ydoc==3.4.0 pycrdt==0.12.46 pytest pytest-asyncio
+          .venv/bin/python -m pytest -q packages/agent-jupyter-toolkit/tests/test_notebook_consistency.py
+
   test-dependency-resolution:
     name: Test ${{ matrix.resolution }} direct dependencies
     runs-on: ubuntu-latest

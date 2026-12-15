@@ -60,3 +60,47 @@ async def test_notebook_buffer_cell_id_reads_and_move(tmp_path):
         assert buffer.dirty is True
     finally:
         await transport.stop()
+
+
+async def test_in_place_changes_are_saved_and_failed_saves_remain_dirty(tmp_path, monkeypatch):
+    transport = make_document_transport(mode="local", local_path=str(tmp_path / "edits.ipynb"))
+    await transport.start()
+    buf = NotebookBuffer(transport)
+    await buf.load()
+    buf.append_code_cell("x=1")
+    await buf.commit()
+    buf[0]["source"] = "x=2"
+    buf.metadata["title"] = "Staged"
+    assert buf.dirty
+    with monkeypatch.context() as patch:
+
+        def fail(_doc):
+            raise OSError("full")
+
+        patch.setattr(transport, "_atomic_write", fail)
+        with pytest.raises(OSError):
+            await buf.commit()
+        assert buf.dirty
+    await buf.commit()
+    assert not buf.dirty
+    assert (await transport.get_cell(0))["source"] == "x=2"
+    assert (await transport.get_metadata())["title"] == "Staged"
+    await transport.stop()
+
+
+async def test_background_failure_retries_on_close(tmp_path, monkeypatch, caplog):
+    transport = make_document_transport(
+        mode="local", local_path=str(tmp_path / "pending.ipynb"), local_autosave_delay=0.001
+    )
+    await transport.start()
+    with monkeypatch.context() as patch:
+
+        def fail(_doc):
+            raise OSError("disk offline")
+
+        patch.setattr(transport, "_atomic_write", fail)
+        await transport.append_code_cell("persist_me = True")
+        await transport._pending_write
+        assert "Background notebook save failed" in caplog.text
+    await transport.stop()
+    assert (await transport.get_cell(0))["source"] == "persist_me = True"

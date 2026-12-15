@@ -108,17 +108,8 @@ class NotebookDocumentTransport(Protocol):
         ...
 
     async def save(self, content: dict[str, Any]) -> None:
-        """
-        Persist the entire notebook model.
-
-        Args:
-            content: An nbformat-like dict as returned by `fetch()`.
-
-        Raises:
-            RuntimeError: on IO/network errors or unexpected server responses.
-            TypeError: if `content` is not a dict.
-        """
-        ...
+        """Persist a notebook or explicitly reject unsupported snapshot writes."""
+        raise NotImplementedError("This transport does not support snapshot writes")
 
     # ---------- cell mutations: code ----------
 

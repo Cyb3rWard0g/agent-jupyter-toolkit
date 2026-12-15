@@ -535,3 +535,48 @@ async def test_run_all_reports_document_conflict_as_failure(tmp_path):
     assert result.cells[0].status == "ok"
     assert result.cells[0].persistence_status == "error"
     assert result.first_failure is result.cells[0]
+
+
+async def test_collaborative_buffer_saves_by_revision_and_rejects_stale_snapshot(monkeypatch):
+    from agent_jupyter_toolkit.notebook import NotebookBuffer
+
+    transport = CollabYjsDocumentTransport("http://unused", "staged.ipynb")
+    doc = pycrdt.Doc()
+    notebook = YNotebook(doc)
+    notebook.set(nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("first")]))
+    transport._doc, transport._ynb, transport._cells = doc, notebook, notebook.ycells
+    transport._initial_sync_done.set()
+    monkeypatch.setattr(transport, "_broadcast_update", AsyncMock())
+    a, b = NotebookBuffer(transport), NotebookBuffer(transport)
+    await a.load()
+    await b.load()
+    a.append_markdown_cell("added")
+    await a.commit()
+    assert not a.dirty and await transport.cell_count() == 2
+    b[0]["source"] = "stale"
+    with pytest.raises(RuntimeError, match="changed since load"):
+        await b.commit()
+    assert b.dirty and (await transport.get_cell(0))["source"] == "first"
+    a[0]["source"] = "new"
+    await a.commit()
+    assert (await transport.get_cell(0))["source"] == "new"
+    del a[1]
+    del a[0]
+    await a.commit()
+    assert await transport.cell_count() == 0
+
+
+async def test_close_reports_final_write_failure_after_kernel_shutdown(tmp_path, monkeypatch):
+    doc = LocalFileDocumentTransport(str(tmp_path / "flush.ipynb"), autosave_delay=60)
+    session = NotebookSession(kernel=AsyncMock(), doc=doc)
+    await session.start()
+    await doc.append_code_cell("pending")
+
+    def fail(_nb):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(doc, "_atomic_write", fail)
+    with pytest.raises(OSError, match="storage unavailable"):
+        await session.stop()
+    session.kernel.shutdown.assert_awaited_once()
+    assert (await doc.get_cell(0))["source"] == "pending"

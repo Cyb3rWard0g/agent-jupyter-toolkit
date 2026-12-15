@@ -45,11 +45,11 @@ def _parse_headers(headers_json: str | None) -> dict[str, str] | None:
 def make_document_transport(
     mode: str,
     *,
-    local_path: str | None,
-    remote_base: str | None,
-    remote_path: str | None,
-    token: str | None,
-    headers_json: str | None,
+    local_path: str | None = None,
+    remote_base: str | None = None,
+    remote_path: str | None = None,
+    token: str | None = None,
+    headers_json: str | None = None,
     prefer_collab: bool = False,
     collaboration_mode: str | None = None,
     create_if_missing: bool = False,
@@ -205,8 +205,7 @@ def make_document_transport(
             raise IndexError(f"get_cell_source: index {index} out of range (notebook is empty)")
 
         async def save(self, content: dict[str, Any]) -> None:
-            """Save (no-op)."""
-            ...
+            raise NotImplementedError("No notebook document is configured")
 
         async def append_code_cell(self, *args, **kwargs) -> int:
             """Append code cell (no-op), returns index 0."""

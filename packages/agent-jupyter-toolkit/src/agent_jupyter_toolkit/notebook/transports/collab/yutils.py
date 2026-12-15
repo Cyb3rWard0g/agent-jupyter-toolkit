@@ -80,3 +80,19 @@ def make_md_cell_dict(source: str, tags: list[str] | None = None) -> dict[str, A
         "metadata": md,
         "source": source,
     }
+
+
+def replace_outputs(ycell: pycrdt.Map, outputs: list[dict[str, Any]]) -> None:
+    """Change only outputs, preserving the cell and collaborative source text."""
+    if not isinstance(ycell.get("outputs"), pycrdt.Array):
+        ycell["outputs"] = pycrdt.Array()
+    target = ycell["outputs"]
+    converted = []
+    for output in outputs:
+        item = dict(output)
+        if item.get("output_type") == "stream":
+            text = item.get("text", "")
+            item["text"] = pycrdt.Text("".join(text) if isinstance(text, list) else text)
+        converted.append(pycrdt.Map(item))
+    target.clear()
+    target.extend(converted)
