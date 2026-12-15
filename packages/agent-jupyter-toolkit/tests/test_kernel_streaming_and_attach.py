@@ -605,14 +605,51 @@ async def test_timeout_preserves_request_identity_and_attached_interrupt():
             )
         ) as attached:
             result = await owner.execute(
-                "import time\ntime.sleep(8)",
+                # Let Python service the Windows interrupt event between sleeps.
+                "import time\nfor _ in range(200):\n    time.sleep(0.05)",
                 timeout=0.3,
                 stop_on_error=False,
                 metadata={"cellId": "slow"},
             )
             assert result.timed_out and result.outcome == "unknown" and result.request_id
-            await attached.interrupt()
-            assert (await owner.execute("42", timeout=5)).status == "ok"
+            if os.name == "nt":
+                with pytest.raises(UnsupportedKernelCapabilityError, match="Windows"):
+                    await attached.interrupt()
+                await owner.interrupt()
+            else:
+                await attached.interrupt()
+            recovered = await owner.execute("42", timeout=5)
+            assert recovered.status == "ok", recovered.stderr
+            assert recovered.outputs[-1]["data"]["text/plain"] == "42"
+
+
+async def test_windows_attachment_checks_kernel_implementation_before_interrupt(monkeypatch):
+    monkeypatch.setattr("agent_jupyter_toolkit.kernel.transports.local.platform", "win32")
+    async with create_session() as owner:
+        async with create_session(
+            SessionConfig(
+                connection_file_name=owner.session_info().connection_file,
+                allow_attached_interrupt=True,
+            )
+        ) as attached:
+            channel = attached.kernel_manager.client.control_channel
+            send = Mock()
+            monkeypatch.setattr(channel, "send", send)
+            with pytest.raises(UnsupportedKernelCapabilityError, match="Windows"):
+                await attached.interrupt()
+            send.assert_not_called()
+
+
+async def test_windows_attachment_allows_kernels_with_message_interrupts(monkeypatch):
+    monkeypatch.setattr("agent_jupyter_toolkit.kernel.transports.local.platform", "win32")
+    transport = LocalTransport(allow_attached_interrupt=True)
+    transport.kernel_manager._kc = SimpleNamespace(
+        shell_channel=SimpleNamespace(kernel_implementation="custom")
+    )
+    request = AsyncMock(return_value={"content": {"status": "ok"}})
+    monkeypatch.setattr(transport, "_control_reply", request)
+    await transport.interrupt()
+    request.assert_awaited_once_with("interrupt_request")
 
 
 async def test_rebound_server_session_is_never_deleted():

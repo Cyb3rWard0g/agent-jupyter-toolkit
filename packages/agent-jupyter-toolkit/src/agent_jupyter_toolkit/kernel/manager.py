@@ -33,7 +33,17 @@ current_request: ContextVar[ExecutionRequest | None] = ContextVar("current_reque
 
 
 class ExecutionChannel(AsyncZMQSocketChannel):
-    """Enrich the validated client message before Session.send signs it."""
+    """Capture the kernel identity at readiness and enrich validated requests."""
+
+    kernel_implementation: str | None = None
+
+    async def get_msg(self, timeout: float | None = None) -> dict:
+        # wait_for_ready already receives this reply. Asking again during
+        # interrupt would block on the busy shell we need to interrupt.
+        msg = await super().get_msg(timeout=timeout)
+        if msg["msg_type"] == "kernel_info_reply":
+            self.kernel_implementation = msg["content"].get("implementation")
+        return msg
 
     def send(self, msg: dict) -> None:
         request = current_request.get()

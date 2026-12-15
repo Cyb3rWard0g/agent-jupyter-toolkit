@@ -20,6 +20,7 @@ import asyncio
 import os
 from collections.abc import Callable
 from queue import Empty
+from sys import platform
 from typing import Any
 
 from jupyter_core.paths import jupyter_runtime_dir
@@ -396,8 +397,20 @@ class LocalTransport(KernelTransport):
             self._supported_features = None
 
     async def interrupt(self) -> None:
-        """Interrupt the running kernel via the KernelManager."""
+        """Use the owner's process handle or an opted-in control request."""
         if self._allow_attached_interrupt and not self._km.owns_kernel:
+            # Windows IPykernel replies "ok" to interrupt_request without
+            # interrupting execution. Only the launcher has its event handle.
+            client = self._km.client
+            if (
+                platform == "win32"
+                and client is not None
+                and getattr(client.shell_channel, "kernel_implementation", None) == "ipython"
+            ):
+                raise UnsupportedKernelCapabilityError(
+                    "Attached IPykernel interrupts are unsupported on Windows. "
+                    "Interrupt from the session that started the kernel."
+                )
             reply = await self._control_reply("interrupt_request")
             self._raise_control_error(reply.get("content") or {}, "interrupt attached kernel")
             return

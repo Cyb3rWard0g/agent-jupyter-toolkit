@@ -15,7 +15,7 @@ passed to `create_session()`:
 | `mode` | `str` | `"local"` | `"local"`, `"server"` or the `"remote"` alias |
 | `kernel_name` | `str` | `"python3"` | Kernel spec to spawn |
 | `connection_file_name` | `str \| None` | `None` | Attach to existing kernel (local mode) |
-| `allow_attached_interrupt` | `bool` | `False` | Opt in to sending an interrupt over an attached kernel's control channel. It affects all clients. |
+| `allow_attached_interrupt` | `bool` | `False` | Opt in to a control interrupt that affects all clients. Windows IPykernel requires the owning session. |
 | `packer` | `str \| None` | `None` | Serializer name (`"json"`, `"orjson"`) |
 | `startup_timeout` | `float` | `60.0` | Seconds to wait for local kernel readiness |
 | `cwd` | `str \| None` | `None` | Working directory for a newly launched local kernel |

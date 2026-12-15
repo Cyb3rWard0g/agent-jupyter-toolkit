@@ -232,7 +232,10 @@ print(result.status)  # "error" (KeyboardInterrupt)
 A managed local kernel receives a process interrupt. To interrupt an attached
 local kernel, explicitly set `allow_attached_interrupt=True` when connecting.
 This sends an `interrupt_request` on the control channel and can interrupt
-another user's execution. Remote sessions send `POST /api/kernels/{id}/interrupt`.
+another user's execution. On Windows, IPykernel requires the launcher's
+interrupt handle. An attached session raises `UnsupportedKernelCapabilityError`
+in that case. Use `await owner.interrupt()` on the session that launched the
+kernel. Remote sessions send `POST /api/kernels/{id}/interrupt`.
 
 ### Subshells and debugging
 
