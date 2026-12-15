@@ -20,9 +20,10 @@ from urllib.parse import quote
 import aiohttp
 import nbformat
 
+from ..cells import CellMove, cell_index
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
-from ..utils import create_notebook_via_contents_api, validate_notebook
+from ..utils import create_notebook_via_contents_api, prepare_notebook_write, read_v4
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +124,7 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         self._session: aiohttp.ClientSession | None = None
         self._on_change: list[Callable[[dict[str, Any]], None]] = []
         self._lock: asyncio.Lock = asyncio.Lock()
+        self.created = False
         self._create_if_missing = bool(create_if_missing)
         self._timeout = float(request_timeout)
 
@@ -160,6 +162,7 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
                     check_exists=True,
                     timeout=self._timeout,
                 )
+                self.created = created
                 if created:
                     log.info("Notebook created successfully at %s", self._path)
             except Exception as e:
@@ -198,7 +201,13 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         content = model.get("content") or {}
         if not isinstance(content, dict):
             raise RuntimeError(f"Contents GET returned unexpected content for {self._path}")
-        return _normalize_multiline(content)
+        node = read_v4(content)
+        # A Contents response may include per-cell UI trust flags. nbformat
+        # intentionally strips these on disk. Preserve them for inspection only.
+        for raw, cell in zip(content["cells"], node.cells, strict=True):
+            if "trusted" in raw["metadata"]:
+                cell.metadata.trusted = raw["metadata"]["trusted"]
+        return json.loads(json.dumps(node))
 
     async def get_cell(self, index: int) -> dict[str, Any]:
         """Return the cell at *index* via the Contents API.
@@ -245,9 +254,9 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
 
     async def _save(self, content: dict[str, Any], *, expected_revision: str | None) -> None:
         assert self._session is not None, "Call start() first"
-        candidate = nbformat.from_dict(content)
-        validate_notebook(candidate)
-        content = json.loads(nbformat.writes(candidate, version=4))
+        candidate = nbformat.v4.to_notebook(content)
+        prepare_notebook_write(candidate)
+        content = json.loads(nbformat.v4.writes(candidate, split_lines=False))
         await self._check_stale(expected_revision=expected_revision)
         url = f"{self._base}/api/contents/{quote(self._path)}"
         body = {"type": "notebook", "format": "json", "content": content}
@@ -280,6 +289,8 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
                 # normalize if server returns something unexpected
                 cells = []
             index = mutator(cells)
+            if kind == "move" and event and event["from"] == event["to"]:
+                return index
             content["cells"] = cells
             await self.save(content)
             log.debug("Contents mutation '%s' at index %s", kind, index)
@@ -495,17 +506,18 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         )
 
     async def delete_cell(self, index: int) -> None:
-        """Delete the cell at `index`."""
+        await self._delete_cell(index)
 
-        def m(cells):
-            if index < 0 or index >= len(cells):
-                raise IndexError(f"delete_cell: index {index} out of range 0..{len(cells) - 1}")
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        return await self._delete_cell(cell_id)
+
+    async def _delete_cell(self, target: int | str) -> int:
+        def mutate(cells):
+            index = cell_index(cells, target)
             del cells[index]
             return index
 
-        await self._mutate_cells(m, kind="delete")
-
-    # ---------- cell addressing by ID ----------
+        return await self._mutate_cells(mutate, kind="delete")
 
     async def resolve_cell_index(self, cell_id: str) -> int:
         """Return the zero-based index of the cell matching *cell_id*.
@@ -606,32 +618,30 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
     # ---------- cell reordering ----------
 
     async def move_cell(self, from_index: int, to_index: int) -> None:
-        """Move the cell at *from_index* to *to_index*.
+        await self._move_cell(CellMove(from_index, to_index))
 
-        The operation is serialized behind the internal mutation lock so it
-        is safe from concurrent modification.  Emits a ``cells-mutated``
-        change event with ``kind="move"``.
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await self._move_cell(CellMove(cell_id, to_index, before_cell_id, after_cell_id))
 
-        Raises:
-            IndexError: if either index is out of range ``[0..len-1]``.
-        """
+    async def _move_cell(self, operation: CellMove) -> tuple[int, int]:
+        event: dict[str, int] = {}
 
-        def m(cells):
-            n = len(cells)
-            if from_index < 0 or from_index >= n:
-                raise IndexError(f"move_cell: from_index {from_index} out of range 0..{n - 1}")
-            if to_index < 0 or to_index >= n:
-                raise IndexError(f"move_cell: to_index {to_index} out of range 0..{n - 1}")
-            if from_index != to_index:
-                cell = cells.pop(from_index)
-                cells.insert(to_index, cell)
-            return to_index
+        def mutate(cells):
+            source, destination = operation.indices(cells)
+            event.update({"from": source, "to": destination})
+            if source != destination:
+                cells.insert(destination, cells.pop(source))
+            return destination
 
-        await self._mutate_cells(
-            m,
-            kind="move",
-            event={"from": from_index, "to": to_index},
-        )
+        await self._mutate_cells(mutate, kind="move", event=event)
+        return event["from"], event["to"]
 
     def on_change(self, cb: Callable[[dict[str, Any]], None]) -> None:
         """Register a callback invoked after save/mutation."""
@@ -661,6 +671,8 @@ class ContentsApiDocumentTransport(NotebookDocumentTransport):
         """
         model = await self._fetch_metadata(allow_missing=True)
         if model is None:
+            if expected_revision is not None or self._has_freshness_baseline:
+                raise RuntimeError(f"Notebook {self._path!r} was deleted or renamed externally")
             return
         server_ts = model.get("last_modified")
         if not self._has_freshness_baseline:
@@ -714,18 +726,3 @@ def _validate_tags(tags: list[str]) -> None:
     """Ensure tags is a list of strings (raise TypeError otherwise)."""
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise TypeError("tags must be a list of strings")
-
-
-def _normalize_multiline(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    source = value.get("source")
-    if isinstance(source, list):
-        value["source"] = "".join(str(part) for part in source)
-    if value.get("output_type") == "stream" and isinstance(value.get("text"), list):
-        value["text"] = "".join(str(part) for part in value["text"])
-    for cell in value.get("cells", []) if isinstance(value.get("cells"), list) else []:
-        _normalize_multiline(cell)
-    for output in value.get("outputs", []) if isinstance(value.get("outputs"), list) else []:
-        _normalize_multiline(output)
-    return value

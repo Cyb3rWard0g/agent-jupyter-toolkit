@@ -111,7 +111,7 @@ session-ID argument.
 
 ### Tool Definitions
 
-All 43 core MCP tools are registered through `register_notebook_tools(mcp)`.
+All 45 core MCP tools are registered through `register_notebook_tools(mcp)`.
 Each tool is a decorated async function with `ToolAnnotations` describing its
 behavior:
 

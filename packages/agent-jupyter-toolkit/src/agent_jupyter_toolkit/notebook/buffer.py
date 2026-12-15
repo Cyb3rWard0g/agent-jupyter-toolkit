@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import MutableSequence
+from copy import deepcopy
 from typing import Any
 
 import nbformat
 
 from .cells import create_code_cell, create_markdown_cell
 from .transport import NotebookDocumentTransport
+from .utils import prepare_notebook_write
 
 
 class NotebookBuffer(MutableSequence):
@@ -29,31 +31,38 @@ class NotebookBuffer(MutableSequence):
     def __init__(self, transport: NotebookDocumentTransport) -> None:
         self._transport = transport
         self._doc: dict[str, Any] | None = None
-        self._dirty = False
+        self._saved: dict[str, Any] | None = None
         self._revision: str | None = None
 
     async def load(self) -> None:
         """Fetch the notebook from the transport into memory."""
         self._doc = await self._transport.fetch()
         self._revision = getattr(self._transport, "last_modified", None)
-        self._dirty = False
+        self._saved = deepcopy(self._doc)
 
     async def commit(self) -> None:
         """Persist the in-memory notebook to the transport."""
         self._ensure_loaded()
-        if self._dirty:
-            save_snapshot = getattr(self._transport, "save_snapshot", None)
-            if callable(save_snapshot):
-                await save_snapshot(self._doc, self._revision)
-                self._revision = getattr(self._transport, "last_modified", None)
-            else:
-                await self._transport.save(self._doc)
-            self._dirty = False
+        if not self.dirty:
+            return
+        # Freeze this commit so edits made during an awaited save stay pending.
+        if self.nbformat_minor < 5:
+            upgraded = nbformat.from_dict(deepcopy(self._doc))
+            prepare_notebook_write(upgraded)
+            self._doc = dict(upgraded)
+        candidate = deepcopy(self._doc)
+        save_snapshot = getattr(self._transport, "save_snapshot", None)
+        if callable(save_snapshot):
+            await save_snapshot(candidate, self._revision)
+            self._revision = getattr(self._transport, "last_modified", None)
+        else:
+            await self._transport.save(candidate)
+        self._saved = candidate
 
     @property
     def dirty(self) -> bool:
-        """True if the buffer has uncommitted changes."""
-        return self._dirty
+        """Include edits through mutable cell, output and metadata dictionaries."""
+        return self._doc != self._saved
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -65,7 +74,6 @@ class NotebookBuffer(MutableSequence):
     def metadata(self, value: dict[str, Any]) -> None:
         self._ensure_loaded()
         self._doc["metadata"] = dict(value)
-        self._dirty = True
 
     @property
     def nbformat(self) -> int:
@@ -91,18 +99,15 @@ class NotebookBuffer(MutableSequence):
         self._ensure_loaded()
         cell = self._normalize_cell(value)
         self._cells[index] = cell
-        self._dirty = True
 
     def __delitem__(self, index: int) -> None:
         self._ensure_loaded()
         del self._cells[index]
-        self._dirty = True
 
     def insert(self, index: int, value: dict[str, Any]) -> None:
         self._ensure_loaded()
         cell = self._normalize_cell(value)
         self._cells.insert(index, cell)
-        self._dirty = True
 
     def append_code_cell(
         self,
@@ -120,7 +125,6 @@ class NotebookBuffer(MutableSequence):
             execution_count=execution_count,
         )
         self._cells.append(self._normalize_cell(cell))
-        self._dirty = True
         return len(self._cells) - 1
 
     def append_markdown_cell(self, source: str, metadata: dict[str, Any] | None = None) -> int:
@@ -128,14 +132,12 @@ class NotebookBuffer(MutableSequence):
         self._ensure_loaded()
         cell = create_markdown_cell(source=source, metadata=metadata)
         self._cells.append(self._normalize_cell(cell))
-        self._dirty = True
         return len(self._cells) - 1
 
     def set_cell_source(self, index: int, source: str) -> None:
         """Replace the source text for a cell."""
         self._ensure_loaded()
         self._cells[index]["source"] = source
-        self._dirty = True
 
     def update_cell_outputs(
         self, index: int, outputs: list[dict[str, Any]], execution_count: int | None
@@ -147,7 +149,6 @@ class NotebookBuffer(MutableSequence):
             raise TypeError("update_cell_outputs requires a code cell")
         cell["outputs"] = list(outputs or [])
         cell["execution_count"] = execution_count
-        self._dirty = True
 
     # ---------- cell addressing by ID ----------
 
@@ -196,7 +197,6 @@ class NotebookBuffer(MutableSequence):
             return
         cell = self._cells.pop(from_index)
         self._cells.insert(to_index, cell)
-        self._dirty = True
 
     @property
     def _cells(self) -> list[dict[str, Any]]:

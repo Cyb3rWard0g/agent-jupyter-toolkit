@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 
 # Type Aliases
 OutputCallback = Callable[[list[dict[str, Any]], int | None], Awaitable[None]]
+DEFAULT_MAX_MESSAGE_BYTES = 72 * 1024 * 1024
 TRANSPORT_ENCRYPTION_MODES = ("disabled", "auto", "required")
 
 
@@ -67,14 +68,20 @@ class ServerConfig:
     """
 
     base_url: str
-    token: str | None = None
-    headers: dict[str, str] | None = None
+    token: str | None = field(default=None, repr=False)
+    headers: dict[str, str] | None = field(default=None, repr=False)
     kernel_name: str = "python3"
     notebook_path: str | None = None
     request_timeout: float = 30.0
     startup_timeout: float = 60.0
     max_output_bytes: int | None = 50 * 1024 * 1024
     output_callback_timeout: float | None = 30.0
+
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
+
+    def __post_init__(self) -> None:
+        if self.max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
 
 
 @dataclass
@@ -83,13 +90,13 @@ class SessionConfig:
     High-level configuration for creating a kernel session.
 
     Attributes:
-        mode: "local" or "server".
-        kernel_name: Kernel name to spawn (default: "python3"). Used in local mode, and
-                     as default when creating a server kernel/session unless overridden.
+        mode: "local", "server" or its alias "remote".
+        kernel_name: Kernel name for local launch. Set ServerConfig.kernel_name remotely.
         connection_file_name: If provided in local mode, attach to an existing kernel.
         packer: Optional serializer name for jupyter_client.Session (e.g., "json", "orjson").
         transport_encryption: Local CurveZMQ policy ("disabled", "auto", or "required").
-        server: Required when mode == "server"; settings for remote Jupyter Server.
+        server: Settings for server mode. ServerConfig owns all remote launch options.
+        allow_attached_interrupt: Opt in to sending interrupt_request to an attached kernel.
     """
 
     mode: str = "local"
@@ -105,6 +112,7 @@ class SessionConfig:
     transport_encryption: str = "disabled"
     manager_factory: Callable[..., Any] | None = None
     server: ServerConfig | None = None
+    allow_attached_interrupt: bool = False
 
 
 @dataclass(frozen=True)

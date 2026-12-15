@@ -158,13 +158,18 @@ class NotebookActions:
             return {"ok": False, "error": str(exc)}
 
     async def cell_source_set_by_id(
-        self, cell_id: str, source: str, notebook_path: str | None = None
+        self,
+        cell_id: str,
+        source: str,
+        notebook_path: str | None = None,
+        expected_source: str | None = None,
     ) -> dict[str, Any]:
-        """Replace a cell's source using its stable ID without executing it."""
+        """Edit by ID without executing. Supply expected_source to reject a stale edit."""
         session = self.workspace.get(notebook_path)
         try:
-            cell_index = await session.doc.resolve_cell_index(cell_id)
-            await session.doc.set_cell_source(cell_index, source)
+            cell_index = await session.doc.set_cell_source_by_id(
+                cell_id, source, expected_source=expected_source
+            )
             return {"ok": True, "cell_id": cell_id, "cell_index": cell_index, "source": source}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -249,8 +254,12 @@ class NotebookActions:
     async def variable_get(self, name: str, notebook_path: str | None = None) -> dict[str, Any]:
         """Read a JSON-compatible variable value; DataFrames require separate analysis."""
         session = self.workspace.get(notebook_path)
-        value = await self._get_variable_value_fn(session.kernel, name)
-        return {"ok": value is not None, "name": name, "value": value}
+        if self._get_variable_value_fn is get_variable_value:
+            found, value = await self._variable_manager_cls(session.kernel).lookup(name)
+        else:
+            value = await self._get_variable_value_fn(session.kernel, name)
+            found = value is not None
+        return {"ok": found, "name": name, "value": value}
 
     async def variable_set(
         self, name: str, value: Any, notebook_path: str | None = None

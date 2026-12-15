@@ -5,11 +5,12 @@ This module provides functions to install and manage Python packages
 in kernel environments, ensuring agents can work with required dependencies.
 """
 
-import json
 import logging
 from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
+
+from ..kernel.python_helper import run_python_helper
 
 logger = logging.getLogger(__name__)
 
@@ -75,33 +76,12 @@ def _validate_requirements(packages: list[str]) -> None:
 
 
 async def _run_json(session, code: str, *, timeout: float) -> dict[str, Any]:
-    """
-    Execute `code` in the kernel and return a JSON object parsed from the LAST
-    line printed to stdout. If the code does not produce valid JSON on its last
-    stdout line, raise RuntimeError. This is strict by design.
-    """
-    from .execution import execute_code
-
-    result = await execute_code(session, code, timeout=timeout)
-
-    if result.status != "ok":
-        raise RuntimeError(f"Kernel error: {result.error_message or 'unknown'}")
-
-    stdout = result.stdout or ""
-    if not stdout.strip():
-        raise RuntimeError("Kernel produced no stdout to parse as JSON.")
-
-    last = stdout.strip().splitlines()[-1]
-    try:
-        return json.loads(last)
-    except Exception as e:
-        # include a small excerpt for diagnostics
-        excerpt = stdout[-500:] if len(stdout) > 500 else stdout
-        raise RuntimeError(
-            f"Failed to parse JSON from kernel stdout: {e}\n"
-            f"Last line: {last!r}\n"
-            f"Stdout excerpt:\n{excerpt}"
-        ) from e
+    if not await session.is_alive():
+        await session.start()
+    result = await run_python_helper(session, code, timeout=timeout)
+    if not isinstance(result, dict):
+        raise RuntimeError("Package helper returned an invalid report")
+    return result
 
 
 async def check_package_availability(
@@ -120,12 +100,11 @@ async def check_package_availability(
         { "pkg": True|False, ... }
 
     Raises:
-        RuntimeError if kernel did not produce valid JSON as the last stdout line.
+        RuntimeError if the kernel did not return a JSON report.
     """
     _validate_requirements(packages)
     code = f"""
 import importlib.metadata as _im
-import json
 
 PKGS = {packages!r}
 {_REQUIREMENT_HELPERS}
@@ -134,7 +113,7 @@ status = {{}}
 for p in PKGS:
     status[p] = requirement_satisfied(p)
 
-print(json.dumps(status))
+result = status
 """
     return await _run_json(session, code, timeout=timeout)
 
@@ -162,11 +141,11 @@ async def ensure_packages_with_report(
         }
 
     Raises:
-        RuntimeError if kernel did not produce valid JSON as the last stdout line.
+        RuntimeError if the kernel did not return a JSON report.
     """
     _validate_requirements(packages)
     code = f"""
-import sys, subprocess, json, shutil
+import sys, subprocess, shutil
 import importlib.metadata as _im
 
 PKGS = {packages!r}
@@ -228,7 +207,7 @@ for pip_name in PKGS:
 
     rep[pip_name] = entry
 
-print(json.dumps({{"success": all(v["success"] for v in rep.values()), "report": rep}}))
+result = {{"success": all(v["success"] for v in rep.values()), "report": rep}}
 """
     return await _run_json(session, code, timeout=timeout)
 
@@ -311,7 +290,7 @@ async def uninstall_packages(
     """
     _validate_requirements(packages)
     code = f"""
-import sys, subprocess, json, shutil
+import sys, subprocess, shutil
 import importlib.metadata as _im
 
 PKGS = {packages!r}
@@ -365,7 +344,7 @@ for pip_name in PKGS:
     rep[pip_name] = entry
 
 ok = all(v["uninstalled"] or not v["was_installed"] for v in rep.values())
-print(json.dumps({{"success": ok, "report": rep}}))
+result = {{"success": ok, "report": rep}}
 """
     return await _run_json(session, code, timeout=timeout)
 
@@ -386,7 +365,6 @@ async def get_package_versions(
     _validate_requirements(packages)
     code = f"""
 import importlib.metadata as _im
-import json
 
 PKGS = {packages!r}
 {_REQUIREMENT_HELPERS}
@@ -398,7 +376,7 @@ for p in PKGS:
     except _im.PackageNotFoundError:
         versions[p] = None
 
-print(json.dumps(versions))
+result = versions
 """
     return await _run_json(session, code, timeout=timeout)
 

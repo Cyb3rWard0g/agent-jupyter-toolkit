@@ -19,15 +19,18 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Callable
+from queue import Empty
+from sys import platform
 from typing import Any
 
 from jupyter_core.paths import jupyter_runtime_dir
 
 from ..callbacks import OutputCallbackDispatcher
+from ..debug_events import DebugEvents
 from ..execution_state import ExecutionState
 from ..history import decode_history_entries
 from ..hooks import kernel_hooks
-from ..manager import KernelManager
+from ..manager import ExecutionChannel, ExecutionRequest, KernelManager, current_request
 from ..transport import KernelTransport
 from ..types import (
     CompleteResult,
@@ -72,6 +75,7 @@ class LocalTransport(KernelTransport):
         max_output_bytes: int | None = 50 * 1024 * 1024,
         output_callback_timeout: float | None = 30.0,
         transport_encryption: str = "disabled",
+        allow_attached_interrupt: bool = False,
         manager_factory: Callable[..., KernelManager] | None = None,
     ) -> None:
         """
@@ -109,11 +113,14 @@ class LocalTransport(KernelTransport):
             kernel_args=kernel_args,
             transport_encryption=transport_encryption,
         )
-        self._request_lock = asyncio.Lock()
+        self._request_lock = getattr(self._km, "shell_lock", None) or asyncio.Lock()
+        self._allow_attached_interrupt = allow_attached_interrupt
         self._control_lock = asyncio.Lock()
         self._max_output_bytes = max_output_bytes
         self._output_callback_timeout = output_callback_timeout
         self._supported_features: set[str] | None = None
+        self._debug_events: DebugEvents | None = None
+        self._debug_reader: asyncio.Task | None = None
 
     @property
     def kernel_manager(self) -> KernelManager:
@@ -183,10 +190,12 @@ class LocalTransport(KernelTransport):
 
     async def shutdown(self) -> None:
         """Close channels and terminate only a kernel created by this client."""
+        await self._stop_debug_reader()
         await self._km.shutdown()
 
     async def shutdown_kernel(self) -> None:
         """Explicitly terminate the kernel, including an attached kernel."""
+        await self._stop_debug_reader()
         await self._km.shutdown(force_kernel=True)
 
     async def is_alive(self) -> bool:
@@ -296,7 +305,8 @@ class LocalTransport(KernelTransport):
         state = ExecutionState(max_output_bytes=self._max_output_bytes)
 
         # Trigger pre-execution hooks for instrumentation/logging
-        kernel_hooks.trigger_before_execute_hooks(code)
+        if not silent:
+            kernel_hooks.trigger_before_execute_hooks(code)
 
         callbacks = OutputCallbackDispatcher(
             output_callback,
@@ -308,51 +318,30 @@ class LocalTransport(KernelTransport):
         # Custom output hook to capture outputs for our result object
         def output_hook(msg: dict[str, Any]) -> None:
             """Capture IOPub messages and fold them into our ExecutionResult."""
-            kernel_hooks.trigger_output_hooks(msg)
+            if not silent:
+                kernel_hooks.trigger_output_hooks(msg)
             if state.apply(msg):
                 callbacks.publish()
 
+        request = ExecutionRequest(metadata, subshell_id)
+        token = current_request.set(request)
         try:
-            original_execute = kc.execute
-            if metadata or subshell_id is not None:
-
-                def _execute_with_metadata(
-                    source,
-                    silent=False,
-                    store_history=True,
-                    user_expressions=None,
-                    allow_stdin=None,
-                    stop_on_error=True,
-                ):
-                    content = {
-                        "code": source,
-                        "silent": silent,
-                        "store_history": store_history,
-                        "user_expressions": user_expressions or {},
-                        "allow_stdin": bool(allow_stdin),
-                        "stop_on_error": stop_on_error,
-                    }
-                    message = kc.session.msg("execute_request", content=content, metadata=metadata)
-                    if subshell_id is not None:
-                        message["header"]["subshell_id"] = subshell_id
-                    kc.shell_channel.send(message)
-                    return message["header"]["msg_id"]
-
-                kc.execute = _execute_with_metadata
-            try:
-                reply = await kc.execute_interactive(
-                    code,
-                    silent=silent,
-                    store_history=store_history,
-                    user_expressions=user_expressions,
-                    allow_stdin=allow_stdin,
-                    stop_on_error=stop_on_error,
-                    timeout=timeout,
-                    output_hook=output_hook,
+            if (metadata or subshell_id is not None) and not isinstance(
+                kc.shell_channel, ExecutionChannel
+            ):
+                raise UnsupportedKernelCapabilityError(
+                    "Metadata and subshells require the toolkit execution channel"
                 )
-            finally:
-                if metadata or subshell_id is not None:
-                    kc.execute = original_execute
+            reply = await kc.execute_interactive(
+                code,
+                silent=silent,
+                store_history=store_history,
+                user_expressions=user_expressions,
+                allow_stdin=allow_stdin,
+                stop_on_error=stop_on_error,
+                timeout=timeout,
+                output_hook=output_hook,
+            )
             state.apply({"msg_type": "execute_reply", "content": reply.get("content", {})})
             res = state.result()
             res.request_id = (reply.get("parent_header") or {}).get("msg_id")
@@ -377,12 +366,15 @@ class LocalTransport(KernelTransport):
             res.stderr += f"\n{type(e).__name__}: {e}"
             kernel_hooks.trigger_on_error_hooks(e)
         finally:
+            current_request.reset(token)
             callback_error = await callbacks.finish()
+
+        res.request_id = request.request_id or res.request_id
 
         if callback_error is not None:
             kernel_hooks.trigger_on_error_hooks(callback_error)
         callbacks.apply_to(res)
-        if completed_request:
+        if completed_request and not silent:
             kernel_hooks.trigger_after_execute_hooks(res)
 
         return res
@@ -400,11 +392,28 @@ class LocalTransport(KernelTransport):
             RuntimeError: If no kernel is currently managed.
         """
         async with self._request_lock:
+            await self._stop_debug_reader()
             await self._km.restart()
             self._supported_features = None
 
     async def interrupt(self) -> None:
-        """Interrupt the running kernel via the KernelManager."""
+        """Use the owner's process handle or an opted-in control request."""
+        if self._allow_attached_interrupt and not self._km.owns_kernel:
+            # Windows IPykernel replies "ok" to interrupt_request without
+            # interrupting execution. Only the launcher has its event handle.
+            client = self._km.client
+            if (
+                platform == "win32"
+                and client is not None
+                and getattr(client.shell_channel, "kernel_implementation", None) == "ipython"
+            ):
+                raise UnsupportedKernelCapabilityError(
+                    "Attached IPykernel interrupts are unsupported on Windows. "
+                    "Interrupt from the session that started the kernel."
+                )
+            reply = await self._control_reply("interrupt_request")
+            self._raise_control_error(reply.get("content") or {}, "interrupt attached kernel")
+            return
         await self._km.interrupt()
 
     async def complete(self, code: str, cursor_pos: int) -> CompleteResult:
@@ -498,8 +507,46 @@ class LocalTransport(KernelTransport):
         if not isinstance(request, dict):
             raise TypeError("debug request must be a dictionary")
         await self._require_feature("debugger")
+        if request.get("command") == "initialize":
+            self._listen_for_debug_events()
         reply = await self._control_reply("debug_request", request)
         return dict(reply.get("content") or {})
+
+    async def debug_events(self) -> dict:
+        """Subscribe once, then drain events independently of the shell channel."""
+        await self._require_feature("debugger")
+        return self._listen_for_debug_events().drain()
+
+    def _listen_for_debug_events(self) -> DebugEvents:
+        if self._debug_reader and self._debug_reader.done():
+            self._debug_reader.result()
+        if self._debug_events is None:
+            client = self._km.client
+            if client is None:
+                raise RuntimeError("Start the kernel before subscribing to debug events")
+            # A second SUB socket avoids stealing execute_interactive frames.
+            # Clone the signing session to keep its duplicate-digest cache independent.
+            signing = client.session.clone()
+            channel = client.iopub_channel_class(client.connect_iopub(), signing, client.ioloop)
+            events = DebugEvents()
+            self._debug_events = events
+            self._debug_reader = asyncio.create_task(self._read_debug_events(channel, events))
+            self._debug_reader.add_done_callback(lambda _: channel.close())
+        return self._debug_events
+
+    @staticmethod
+    async def _read_debug_events(channel, events: DebugEvents) -> None:
+        while True:
+            msg = await channel.get_msg()
+            if msg.get("msg_type") == "debug_event":
+                events.record(msg["content"])
+
+    async def _stop_debug_reader(self) -> None:
+        task, self._debug_reader = self._debug_reader, None
+        self._debug_events = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def create_subshell(self) -> str:
         """Create an advertised kernel subshell."""
@@ -551,11 +598,17 @@ class LocalTransport(KernelTransport):
             client = self._km.client
             message = client.session.msg(msg_type, content=content or {})
             client.control_channel.send(message)
-            return await client._recv_reply(
-                message["header"]["msg_id"],
-                timeout=10,
-                channel="control",
-            )
+            expected = msg_type.removesuffix("_request") + "_reply"
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        reply = await client.get_control_msg(timeout=10)
+                        parent = (reply.get("parent_header") or {}).get("msg_id")
+                        kind = reply.get("msg_type") or reply.get("header", {}).get("msg_type")
+                        if parent == message["header"]["msg_id"] and kind == expected:
+                            return reply
+            except (Empty, TimeoutError) as exc:
+                raise TimeoutError(f"Timed out waiting for {expected}") from exc
 
     @staticmethod
     def _raise_control_error(content: dict, operation: str) -> None:

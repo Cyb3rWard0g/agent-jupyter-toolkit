@@ -180,3 +180,38 @@ async def test_http_transport_uses_supported_sdk_bind_configuration(monkeypatch,
         run.assert_awaited_once_with()
         assert server.settings.host == "127.0.0.1"
         assert server.settings.port == 8123
+
+
+def test_workspace_limits_and_local_notebook_cwd(monkeypatch):
+    monkeypatch.setenv("MCP_JUPYTER_NOTEBOOK_CWD", "yes")
+    monkeypatch.setenv("MCP_JUPYTER_MAX_MESSAGE_BYTES", "1234567")
+    cfg = process_config(_config_args(mode="local"))
+    assert cfg["notebook_cwd"]
+    assert cfg["max_message_bytes"] == 1234567
+    with pytest.raises(ValueError, match="notebook_cwd"):
+        process_config(_config_args(mode="server"))
+    cfg = process_config(_config_args(mode="server", notebook_cwd=False, max_message_bytes=4321))
+    assert cfg["max_message_bytes"] == 4321
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        process_config(_config_args(mode="local", max_message_bytes=0))
+
+
+@pytest.mark.asyncio
+async def test_shutdown_reports_final_write_failure(monkeypatch):
+    import mcp_jupyter_notebook.server as server
+    from mcp_jupyter_notebook.context import SessionManager
+
+    manager = SessionManager({"mode": "server"})
+    session = SimpleNamespace(
+        start=AsyncMock(), stop=AsyncMock(side_effect=OSError("final flush failed"))
+    )
+    monkeypatch.setattr(manager, "_build_session", lambda _path: session)
+    monkeypatch.setattr(
+        server, "_server_config", {"mode": "server", "notebook_path": "pending.ipynb"}
+    )
+    monkeypatch.setattr(server, "SessionManager", lambda **kwargs: manager)
+    with pytest.raises(OSError, match="final flush failed"):
+        async with server.app_lifespan(None):
+            assert len(manager) == 1
+    assert len(manager) == 0
+    session.stop.assert_awaited_once()

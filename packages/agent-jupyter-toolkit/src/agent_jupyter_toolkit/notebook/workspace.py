@@ -8,8 +8,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..kernel.types import validate_transport_encryption
-from ._workspace_files import create_workspace_file_backend
+from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES, validate_transport_encryption
+from ._workspace_files import create_workspace_file_backend, server_delete_path
+from .config import local_notebook_path
 from .datasets import NotebookDatasets
 
 if TYPE_CHECKING:
@@ -36,11 +37,17 @@ class NotebookWorkspaceConfig:
     transport_encryption: str = "disabled"
     dataset_root: str | Path | None = None
     kernel_dataset_root: str | None = None
+    notebook_cwd: bool = False
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
 
     def __post_init__(self) -> None:
         if self.mode not in {"local", "server"}:
             raise ValueError("Workspace mode must be 'local' or 'server'")
         validate_transport_encryption(self.transport_encryption, local=self.mode == "local")
+        if self.notebook_cwd and self.mode != "local":
+            raise ValueError("notebook_cwd requires a local workspace")
+        if self.max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
         if self.kernel_dataset_root is not None and self.dataset_root is None:
             raise ValueError("kernel_dataset_root requires dataset_root")
 
@@ -248,7 +255,11 @@ class NotebookWorkspace:
         RuntimeError
             If the file exists but deletion fails.
         """
-        path = self._session_key(path)
+        path = (
+            str(local_notebook_path(path, deleting=True))
+            if self._config.mode == "local"
+            else server_delete_path(path)
+        )
         async with self._registry_lock:
             if self._shutting_down:
                 raise RuntimeError(
@@ -431,17 +442,29 @@ class NotebookWorkspace:
     def _session_key(self, path: str) -> str:
         """Return the canonical registry key used for a notebook path."""
         if self._config.mode == "local":
-            return str(Path(path).expanduser().resolve())
+            return str(local_notebook_path(path))
         return path.strip("/")
 
     async def _open_new_session(self, path: str) -> NotebookSession:
         """Build, start, and register one shared in-flight session."""
         session: NotebookSession | None = None
         try:
-            await self._file_backend.ensure_notebook(path)
+            created = await self._file_backend.ensure_notebook(path)
             log.info("Opening notebook session: %s", path)
             session = self._build_session(path)
             await session.start()
+            if hasattr(session, "kernel") and (created or getattr(session.doc, "created", False)):
+                defaults = await session.kernel.notebook_metadata()
+                existing = await session.doc.get_metadata()
+                # YNotebook initializes both maps with empty names. Retain any
+                # values already supplied by a collaborator.
+                missing = {}
+                for key, value in defaults.items():
+                    current = existing.get(key) or {}
+                    if not current.get("name"):
+                        missing[key] = {**value, **{k: v for k, v in current.items() if v != ""}}
+                if missing:
+                    await session.doc.update_metadata(missing)
             async with self._registry_lock:
                 self._sessions[path] = session
                 if self.default_path is None:
@@ -465,8 +488,6 @@ class NotebookWorkspace:
         log.info("Closing notebook session: %s", path)
         try:
             await session.stop()
-        except Exception as exc:
-            log.warning("Error stopping session for %s: %s", path, exc)
         finally:
             async with self._registry_lock:
                 if self._closing.get(path) is asyncio.current_task():
@@ -475,6 +496,10 @@ class NotebookWorkspace:
     async def _delete_path(self, path: str) -> bool:
         """Close and delete a path while preventing it from being reopened."""
         try:
+            # Refuse invalid targets before stopping a live kernel. The backend
+            # rechecks the file after the potentially long shutdown.
+            if path in self._sessions or path in self._opening:
+                await self._file_backend.validate_delete(path)
             await self.close(path)
             return await self._file_backend.delete_notebook(path)
         finally:
@@ -505,6 +530,7 @@ class NotebookWorkspace:
                 headers=headers,
                 kernel_name=kernel_name,
                 notebook_path=notebook_path,
+                max_message_bytes=cfg.max_message_bytes,
             )
             doc = create_notebook_transport(
                 "remote",
@@ -514,13 +540,17 @@ class NotebookWorkspace:
                 headers=headers,
                 prefer_collab=cfg.prefer_collab,
                 collaboration_mode=cfg.collaboration_mode,
+                max_message_bytes=cfg.max_message_bytes,
                 create_if_missing=True,
             )
             return NotebookSession(kernel=kernel, doc=doc)
 
         # local mode
         kernel = create_kernel(
-            "local", kernel_name=kernel_name, transport_encryption=cfg.transport_encryption
+            "local",
+            kernel_name=kernel_name,
+            transport_encryption=cfg.transport_encryption,
+            cwd=str(Path(notebook_path).parent) if cfg.notebook_cwd else None,
         )
         doc = create_notebook_transport(
             "local",

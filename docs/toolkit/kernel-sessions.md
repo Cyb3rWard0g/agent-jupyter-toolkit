@@ -141,7 +141,7 @@ result = await session.execute(
     user_expressions={"total": "sum(values)"},
     metadata={"cellId": "stable-cell-id"},
     subshell_id=None,        # optional ID from create_subshell()
-    allow_stdin=False,      # enable kernel stdin requests
+    allow_stdin=False,      # server execution requires False
     stop_on_error=True,     # abort queue on error
 )
 ```
@@ -229,8 +229,13 @@ result = await task
 print(result.status)  # "error" (KeyboardInterrupt)
 ```
 
-> **Note:** Interrupt requires a managed kernel (local mode). For remote
-> sessions, it sends `POST /api/kernels/{id}/interrupt` to the server.
+A managed local kernel receives a process interrupt. To interrupt an attached
+local kernel, explicitly set `allow_attached_interrupt=True` when connecting.
+This sends an `interrupt_request` on the control channel and can interrupt
+another user's execution. On Windows, IPykernel requires the launcher's
+interrupt handle. An attached session raises `UnsupportedKernelCapabilityError`
+in that case. Use `await owner.interrupt()` on the session that launched the
+kernel. Remote sessions send `POST /api/kernels/{id}/interrupt`.
 
 ### Subshells and debugging
 
@@ -262,6 +267,15 @@ payloads and responses use the Debug Adapter Protocol shape expected by the
 kernel. Shell and control replies are routed by parent request ID, allowing a
 debug control request to proceed while an execution is paused. Query
 `kernel_info()` before starting that execution so the capability is cached.
+
+A session serializes shell requests, including requests that select a subshell.
+To receive debugger events while a cell is paused, call `await session.debug_events()`
+before executing the cell, or send a DAP `initialize` request. Poll again for
+`events` and `dropped`. Each poll consumes the current batch. The session keeps
+up to 64 events and 1 MiB of encoded content. Restarting resets the subscription.
+
+A timed-out execution can still have changed the kernel. Keep `result.request_id`
+for diagnostics and inspect the outcome before retrying.
 
 ### Execution history
 
@@ -296,18 +310,22 @@ print(identity.kernel_generation, identity.encryption_enabled)
 `shutdown()` terminates resources created by this client and detaches from
 borrowed kernels. Use `shutdown_kernel()` for an explicit destructive shutdown
 of an attached kernel. Remote notebook sessions reuse the unique Sessions API
-kernel for `ServerConfig.notebook_path`; ambiguous duplicates raise an error.
+kernel for `ServerConfig.notebook_path`. Ambiguous duplicates raise an error.
+When a session is missing, the client reserves a kernel in the notebook's
+directory and compares the returned kernel ID with that reservation. If
+another opener wins, the client borrows its kernel and releases the unused
+reservation. Normal cleanup rechecks server bindings before deletion.
 
 ## Variable Management
 
-`VariableManager` provides language-agnostic variable get/set/list operations:
+`VariableManager` uses a Python kernel with IPython expression support.
 
 ```python
 from agent_jupyter_toolkit.kernel.variables import VariableManager
 
 vm = VariableManager(session, language="python")
 
-# Set a variable (serialized via base64-encoded JSON for safety)
+# Set a variable through a silent IPython request
 await vm.set("data", [1, 2, 3])
 
 # Get a variable
@@ -321,11 +339,12 @@ print(names)  # ["data"]
 # List with type/size metadata
 detailed = await vm.list(detailed=True)
 for v in detailed:
-    print(f"{v.name}: {v.type} ({v.size} bytes)")
+    print(v["name"], v["type"], v["size"])
 ```
 
-Variable names are validated as legal Python identifiers. Values are
-transferred using base64-encoded JSON to prevent string injection. `set()`
+Use `found, value = await vm.lookup("data")` when a missing name and an
+existing variable bound to `None` need different handling. Both return `None`
+from `get()`. Variable names must be valid Python identifiers. `set()`
 accepts finite, JSON-compatible values only, and `get()` raises if a kernel
 value cannot be represented as strict JSON. Construct DataFrames, arrays, and
 custom Python objects with normal kernel code or the MIME serialization APIs.

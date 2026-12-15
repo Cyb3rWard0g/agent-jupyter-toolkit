@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -161,6 +162,10 @@ async def test_collaborative_move_preserves_shared_cell_types(monkeypatch):
     assert [cell["source"] for cell in moved["cells"]] == ["b = 2", "c = 3", "a = 1"]
     assert all(isinstance(notebook.ycells[index], pycrdt.Map) for index in range(3))
     assert (await transport.get_cell(2))["source"] == "a = 1"
+    b, c, a = [cell["id"] for cell in moved["cells"]]
+    assert await transport.move_cell_by_id(a, before_cell_id=b) == (2, 0)
+    assert await transport.delete_cell_by_id(c) == 2
+    assert (await transport.get_cell(0))["id"] == a
 
 
 async def test_collaborative_output_update_preserves_concurrent_source_edit(monkeypatch):
@@ -531,3 +536,117 @@ async def test_run_all_reports_document_conflict_as_failure(tmp_path):
     assert result.cells[0].status == "ok"
     assert result.cells[0].persistence_status == "error"
     assert result.first_failure is result.cells[0]
+
+
+async def test_collaborative_buffer_saves_by_revision_and_rejects_stale_snapshot(monkeypatch):
+    from agent_jupyter_toolkit.notebook import NotebookBuffer
+
+    transport = CollabYjsDocumentTransport("http://unused", "staged.ipynb")
+    doc = pycrdt.Doc()
+    notebook = YNotebook(doc)
+    notebook.set(nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("first")]))
+    transport._doc, transport._ynb, transport._cells = doc, notebook, notebook.ycells
+    transport._initial_sync_done.set()
+    monkeypatch.setattr(transport, "_broadcast_update", AsyncMock())
+    a, b = NotebookBuffer(transport), NotebookBuffer(transport)
+    await a.load()
+    await b.load()
+    a.append_markdown_cell("added")
+    await a.commit()
+    assert not a.dirty and await transport.cell_count() == 2
+    b[0]["source"] = "stale"
+    with pytest.raises(RuntimeError, match="changed since load"):
+        await b.commit()
+    assert b.dirty and (await transport.get_cell(0))["source"] == "first"
+    a[0]["source"] = "new"
+    await a.commit()
+    assert (await transport.get_cell(0))["source"] == "new"
+    del a[1]
+    del a[0]
+    await a.commit()
+    assert await transport.cell_count() == 0
+
+
+async def test_close_reports_final_write_failure_after_kernel_shutdown(tmp_path, monkeypatch):
+    doc = LocalFileDocumentTransport(str(tmp_path / "flush.ipynb"), autosave_delay=60)
+    session = NotebookSession(kernel=AsyncMock(), doc=doc)
+    await session.start()
+    await doc.append_code_cell("pending")
+
+    def fail(_nb):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(doc, "_atomic_write", fail)
+    with pytest.raises(OSError, match="storage unavailable"):
+        await session.stop()
+    session.kernel.shutdown.assert_awaited_once()
+    assert (await doc.get_cell(0))["source"] == "pending"
+
+
+async def test_old_minor_migrates_on_first_write_and_reuses_ids(tmp_path):
+    path = tmp_path / "older.ipynb"
+    node = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("old")])
+    node.nbformat_minor = 4
+    del node.cells[0]["id"]
+    nbformat.write(node, path)
+    before = path.read_bytes()
+    doc = LocalFileDocumentTransport(str(path))
+    assert "id" not in (await doc.fetch())["cells"][0]
+    assert before == path.read_bytes()
+    _, added = await doc.append_code_cell_with_id("new")
+    saved = await doc.fetch()
+    assert saved["nbformat_minor"] >= 5
+    first, second = (cell["id"] for cell in saved["cells"])
+    assert added == second != first
+    await doc.set_cell_source_by_id(first, "edited")
+    assert (await doc.get_cell(0))["id"] == first
+
+
+async def test_missing_v45_id_is_never_repaired_during_read(tmp_path):
+    path = tmp_path / "malformed.ipynb"
+    node = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("old")])
+    del node.cells[0]["id"]
+    path.write_text(json.dumps(node))
+    doc = LocalFileDocumentTransport(str(path))
+    with pytest.raises(NotebookValidationError):
+        await doc.fetch()
+    with pytest.raises(NotebookValidationError):
+        await doc.append_code_cell("new")
+    assert json.loads(path.read_text()) == node
+
+
+async def test_fetched_mime_bundles_preserve_json_arrays_and_join_text(tmp_path):
+    path = tmp_path / "mime.ipynb"
+    data = {
+        "text/plain": ["a\n", "b"],
+        "application/json": ["a", "b"],
+        "application/vnd.test+json": ["c", "d"],
+    }
+    code = nbformat.v4.new_code_cell(
+        "display(x)", outputs=[nbformat.v4.new_output("display_data", data=data)]
+    )
+    markdown = nbformat.v4.new_markdown_cell("attachment", attachments={"example": data})
+    path.write_text(json.dumps(nbformat.v4.new_notebook(cells=[code, markdown])))
+    doc = LocalFileDocumentTransport(str(path))
+    cells = (await doc.fetch())["cells"]
+    assert cells[0] == await doc.get_cell(0)
+    expected = {**data, "text/plain": "a\nb"}
+    assert cells[0]["outputs"][0]["data"] == expected
+    assert cells[1]["attachments"]["example"] == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "content"),
+    [
+        ("stream", {"name": "stdout", "text": "sample\n"}),
+        ("display_data", {"data": {"text/plain": "display"}, "metadata": {"size": 2}}),
+        (
+            "execute_result",
+            {"data": {"application/json": [1, 2]}, "metadata": {}, "execution_count": 2},
+        ),
+        ("error", {"ename": "ValueError", "evalue": "message", "traceback": ["line"]}),
+    ],
+)
+async def test_basic_iopub_output_matches_nbformat(kind, content):
+    msg = {"header": {"msg_type": kind}, "content": content}
+    assert fold_iopub_events([msg]).outputs == [nbformat.v4.output_from_msg(msg)]

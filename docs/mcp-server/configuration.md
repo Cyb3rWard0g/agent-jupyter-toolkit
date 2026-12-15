@@ -23,7 +23,7 @@ mcp-jupyter-notebook \
 
 **Requirements:**
 - A running Jupyter server (`jupyter lab`, `jupyter notebook`, or JupyterHub)
-- An API token or password for authentication
+- An API token or authentication headers that work on HTTP and WebSocket requests
 - (Recommended) `jupyter-collaboration` installed on the server for real-time Yjs sync
 
 ### Local Mode
@@ -35,7 +35,14 @@ pip install "mcp-jupyter-notebook[local]"
 mcp-jupyter-notebook --mode local --kernel-name python3
 ```
 
-To require encrypted local kernel channels, start the server with:
+Pass `--notebook-cwd` for local kernels that read files relative to the
+notebook's directory. Otherwise they inherit the server process's working
+directory. Use `JAT_NOTEBOOK_ALLOWLIST` to restrict notebook paths to a
+comma-separated list of local roots. Deletion defaults to the current working
+directory. These checks apply to file tools. Code running in a kernel retains
+the kernel's own filesystem access.
+
+The following command requires encrypted local kernel channels.
 
 ```sh
 mcp-jupyter-notebook --mode local --transport-encryption required
@@ -59,6 +66,8 @@ All configuration can be set via environment variables. This is the recommended 
 | `MCP_JUPYTER_SESSION_MODE` | Session mode: `server` or `local` | `server` |
 | `MCP_JUPYTER_BASE_URL` | Jupyter server URL (required in `server` mode) | — |
 | `MCP_JUPYTER_TOKEN` | Jupyter API token (required in `server` mode) | — |
+| `MCP_JUPYTER_NOTEBOOK_CWD` | Start local kernels in the notebook directory | `false` |
+| `MCP_JUPYTER_MAX_MESSAGE_BYTES` | Maximum bytes per incoming kernel or collaboration WebSocket message | `75497472` |
 | `MCP_JUPYTER_KERNEL_NAME` | Kernel spec name | `python3` |
 | `MCP_JUPYTER_TRANSPORT_ENCRYPTION` | Local kernel CurveZMQ policy (`disabled`, `auto`, or `required`) | `disabled` |
 | `MCP_JUPYTER_NOTEBOOK_PATH` | Path for the notebook file (`.ipynb`). If omitted, a random name is generated (`mcp_<hash>.ipynb`) | auto-generated |
@@ -83,6 +92,9 @@ mcp-jupyter-notebook [OPTIONS]
   --mode MODE             Session mode: server | local
   --base-url URL          Jupyter server URL
   --token TOKEN           Jupyter API token
+  --notebook-cwd          Use the notebook directory for local kernels
+  --no-notebook-cwd       Override a true MCP_JUPYTER_NOTEBOOK_CWD
+  --max-message-bytes N   WebSocket message limit in bytes (default 75497472)
   --kernel-name NAME      Kernel spec name (default: python3)
   --transport-encryption  Local CurveZMQ policy: disabled | auto | required
   --notebook-path PATH    Notebook file path (.ipynb)

@@ -87,7 +87,9 @@ transport = make_document_transport(
 
 With autosave enabled, `save()` is debounced — multiple rapid writes within
 the delay window are coalesced into a single disk write. Call
-`await transport.flush()` to force an immediate write.
+`await transport.flush()` to force an immediate write. Closing retries pending
+writes. If the final write fails, the session and workspace propagate that error
+after cleanup. An explicit `NotebookBuffer.commit()` writes immediately.
 
 ### 2. Contents API Transport
 
@@ -219,7 +221,9 @@ transport = make_document_transport(
 | `"server"` | `disabled` | `ContentsApiDocumentTransport` |
 | `"server"` | `preferred` | Collaboration with classified Contents fallback |
 | `"server"` | `required` | `CollabYjsDocumentTransport`; no fallback |
-| invalid config | — | No-op fallback transport |
+| `"none"` | — | Execution only. Document mutations fail. |
+
+Unknown modes and incomplete local or server paths raise `ValueError`.
 
 ## NotebookSession
 
@@ -301,7 +305,12 @@ Transport saves validate a deep copy and never repair the caller's notebook as
 a side effect. Duplicate cell IDs and other schema violations fail before a
 local atomic replace or Contents API PUT.
 
-Repairs are explicit:
+The local and Contents readers use v4 decoding to join multiline text in
+sources, streams, rich outputs and attachments. JSON arrays stay arrays.
+Editing an older v4 notebook upgrades it on first write and persists cell IDs.
+For v4.5, a missing ID raises a validation error. To repair a malformed file,
+load its raw JSON into a `NotebookNode` and inspect the normalized copy before
+saving it.
 
 ```python
 from agent_jupyter_toolkit.notebook.utils import normalize_notebook, validate_notebook
@@ -316,6 +325,16 @@ This makes generated cell IDs and stripped invalid metadata visible before
 data is written.
 
 ## NotebookBuffer
+
+An in-place change to cell contents or metadata marks the buffer dirty.
+A failed save keeps edits pending. Stale snapshots raise a conflict on local,
+Contents and collaborative transports. Reload and reapply the intended changes
+when another writer has changed or renamed the notebook.
+
+Local and Contents checks precede the write and cannot exclude a simultaneous
+external write. Prefer collaboration for multiple writers. Collaborative commits
+apply a revision-checked YNotebook update. Use `update_metadata_map` for shared
+metadata maps. A live update can precede the server's autosave.
 
 `NotebookBuffer` is an in-memory, `MutableSequence`-based wrapper for staged
 edits with explicit commit:

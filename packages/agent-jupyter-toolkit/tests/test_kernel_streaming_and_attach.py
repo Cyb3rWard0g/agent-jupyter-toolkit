@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -394,7 +395,17 @@ async def test_local_control_request_does_not_wait_for_shell_request_lock():
     client = SimpleNamespace(
         session=SimpleNamespace(msg=Mock(return_value=message)),
         control_channel=SimpleNamespace(send=Mock()),
-        _recv_reply=AsyncMock(return_value={"content": {"success": True, "command": "debugInfo"}}),
+        get_control_msg=AsyncMock(
+            side_effect=[
+                {"parent_header": {"msg_id": "other"}, "msg_type": "debug_reply"},
+                {"parent_header": {"msg_id": "debug-1"}, "msg_type": "interrupt_reply"},
+                {
+                    "parent_header": {"msg_id": "debug-1"},
+                    "header": {"msg_type": "debug_reply"},
+                    "content": {"success": True, "command": "debugInfo"},
+                },
+            ]
+        ),
     )
     transport.kernel_manager._kc = client
 
@@ -421,14 +432,14 @@ async def test_new_server_notebook_session_has_a_name_for_jupyterlab():
     post.return_value.__aenter__.return_value = reply
     transport._session = SimpleNamespace(post=post)
 
-    assert await transport._create_session_for_path(model["path"], "python3") == model
+    assert await transport._create_session_for_path(model["path"], "kernel-1") == model
     post.assert_called_once_with(
         "http://unused/api/sessions",
         json={
             "path": "shared/investigation.ipynb",
             "name": "investigation.ipynb",
             "type": "notebook",
-            "kernel": {"name": "python3"},
+            "kernel": {"id": "kernel-1"},
         },
     )
 
@@ -556,3 +567,164 @@ async def test_server_unregisters_execution_before_waiting_for_final_callback(
 
     assert result.status == "ok"
     assert result.callback_status == "ok"
+
+
+async def test_health_does_not_steal_execution_reply():
+    async with create_session() as session:
+        ready = asyncio.Event()
+
+        async def notify(outputs, count):
+            if any("begin" in item.get("text", "") for item in outputs):
+                ready.set()
+
+        task = asyncio.create_task(
+            session.execute(
+                "import time\nprint('begin',flush=True)\ntime.sleep(0.5)\nprint('end')",
+                timeout=2,
+                output_callback=notify,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            result, healthy = await asyncio.wait_for(
+                asyncio.gather(task, session.kernel_manager.is_healthy()), timeout=4
+            )
+            assert healthy and result.status == "ok" and "end" in result.stdout
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_timeout_preserves_request_identity_and_attached_interrupt():
+    async with create_session() as owner:
+        async with create_session(
+            SessionConfig(
+                connection_file_name=owner.session_info().connection_file,
+                allow_attached_interrupt=True,
+            )
+        ) as attached:
+            result = await owner.execute(
+                # Let Python service the Windows interrupt event between sleeps.
+                "import time\nfor _ in range(200):\n    time.sleep(0.05)",
+                timeout=0.3,
+                stop_on_error=False,
+                metadata={"cellId": "slow"},
+            )
+            assert result.timed_out and result.outcome == "unknown" and result.request_id
+            if os.name == "nt":
+                with pytest.raises(UnsupportedKernelCapabilityError, match="Windows"):
+                    await attached.interrupt()
+                await owner.interrupt()
+            else:
+                await attached.interrupt()
+            recovered = await owner.execute("42", timeout=5)
+            assert recovered.status == "ok", recovered.stderr
+            assert recovered.outputs[-1]["data"]["text/plain"] == "42"
+
+
+async def test_windows_attachment_checks_kernel_implementation_before_interrupt(monkeypatch):
+    monkeypatch.setattr("agent_jupyter_toolkit.kernel.transports.local.platform", "win32")
+    async with create_session() as owner:
+        async with create_session(
+            SessionConfig(
+                connection_file_name=owner.session_info().connection_file,
+                allow_attached_interrupt=True,
+            )
+        ) as attached:
+            channel = attached.kernel_manager.client.control_channel
+            send = Mock()
+            monkeypatch.setattr(channel, "send", send)
+            with pytest.raises(UnsupportedKernelCapabilityError, match="Windows"):
+                await attached.interrupt()
+            send.assert_not_called()
+
+
+async def test_windows_attachment_allows_kernels_with_message_interrupts(monkeypatch):
+    monkeypatch.setattr("agent_jupyter_toolkit.kernel.transports.local.platform", "win32")
+    transport = LocalTransport(allow_attached_interrupt=True)
+    transport.kernel_manager._kc = SimpleNamespace(
+        shell_channel=SimpleNamespace(kernel_implementation="custom")
+    )
+    request = AsyncMock(return_value={"content": {"status": "ok"}})
+    monkeypatch.setattr(transport, "_control_reply", request)
+    await transport.interrupt()
+    request.assert_awaited_once_with("interrupt_request")
+
+
+async def test_rebound_server_session_is_never_deleted():
+    transport = ServerTransport(ServerConfig(base_url="http://unused", token="private-token"))
+    transport._session = SimpleNamespace(close=AsyncMock())
+    transport._owns_session = transport._owns_kernel = True
+    transport._kernel_id, transport._server_session_id = "original", "session"
+    assert "private-token" not in transport._build_ws_url()
+    assert "private-token" not in repr(transport.cfg)
+    transport._sessions_for_kernel = AsyncMock(return_value=[])
+    transport._delete_resource = AsyncMock()
+    await transport.shutdown()
+    transport._delete_resource.assert_not_called()
+
+
+async def test_server_debug_events_bounded_and_separate_from_parent_replies():
+    transport = ServerTransport(ServerConfig(base_url="http://unused"))
+    transport._supported_features = {"debugger"}
+    assert (await transport.debug_events())["events"] == []
+    queue = transport._register_request("executing")
+    for i in range(67):
+        await transport._dispatch_frame(
+            {
+                "msg": {
+                    "header": {"msg_type": "debug_event"},
+                    "parent_header": {"msg_id": "executing"},
+                    "content": {"event": "stopped", "seq": i},
+                }
+            }
+        )
+    await transport._dispatch_frame(
+        {"msg_type": "debug_event", "content": {"body": "x" * 1024 * 1024}}
+    )
+    assert queue.empty()
+    batch = await transport.debug_events()
+    assert batch["dropped"] == 4
+    assert [e["seq"] for e in batch["events"]] == list(range(3, 67))
+    assert await transport.debug_events() == {"dropped": 0, "events": []}
+    await transport.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["local", "server"])
+async def test_debug_events_arrive_while_execute_is_still_running(mode):
+    if mode == "server" and "JAT_SERVER_URL" not in os.environ:
+        pytest.skip("Set JAT_SERVER_URL to test WebSocket debugger events")
+    server = (
+        ServerConfig(base_url=os.environ["JAT_SERVER_URL"], token=os.getenv("JAT_SERVER_TOKEN"))
+        if mode == "server"
+        else None
+    )
+    async with create_session(SessionConfig(mode=mode, server=server)) as session:
+        if "debugger" not in (await session.kernel_info()).supported_features:
+            pytest.skip("Kernel lacks debugger support")
+        assert await session.debug_events() == {"events": [], "dropped": 0}
+        # Publish a synthetic DAP event over the real signed IOPub channel.
+        task = asyncio.create_task(
+            session.execute(
+                """
+import time
+k=get_ipython().kernel
+time.sleep(0.2)
+k.session.send(k.iopub_socket, 'debug_event', {'type':'event','event':'stopped'},
+               parent=k.get_parent(), ident=b'debug_event')
+time.sleep(0.9)
+print("finished")
+""",
+                timeout=8,
+            )
+        )
+        try:
+            async with asyncio.timeout(4):
+                while not (batch := await session.debug_events())["events"]:
+                    await asyncio.sleep(0.02)
+            assert batch["events"][0]["event"] == "stopped"
+            assert not task.done()
+        finally:
+            result = await task
+        assert result.stdout.strip() == "finished"

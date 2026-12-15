@@ -109,20 +109,13 @@ class NotebookSession:
 
     async def stop(self) -> None:
         """
-        Stop document transport then kernel (idempotent, fault-tolerant).
+        Flush the document, propagating save failures after kernel cleanup.
         Always attempts to shut down the kernel, even if not fully started here.
         """
         self._display_targets.clear()
         self._display_generation = None
-        if not self._started:
-            with contextlib.suppress(Exception):
-                await self.doc.stop()
-            with contextlib.suppress(Exception):
-                await self.kernel.shutdown()
-            return
         try:
-            with contextlib.suppress(Exception):
-                await self.doc.stop()
+            await self.doc.stop()
         finally:
             with contextlib.suppress(Exception):
                 await self.kernel.shutdown()

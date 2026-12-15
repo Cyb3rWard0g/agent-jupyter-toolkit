@@ -8,6 +8,7 @@ and use sensible defaults for typical AI agent workflows.
 import logging
 
 from ..kernel import ServerConfig, SessionConfig, create_session
+from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from ..notebook import make_document_transport
 from ..notebook.transport import NotebookDocumentTransport
 
@@ -20,6 +21,7 @@ def create_kernel(
     # Local options
     kernel_name: str = "python3",
     connection_file: str | None = None,
+    allow_attached_interrupt: bool = False,
     packer: str | None = None,
     startup_timeout: float = 60.0,
     cwd: str | None = None,
@@ -33,6 +35,7 @@ def create_kernel(
     token: str | None = None,
     notebook_path: str | None = None,
     headers: dict[str, str] | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
 ):
     """
     Create a kernel session with simplified parameters.
@@ -63,12 +66,15 @@ def create_kernel(
         )
     """
     if mode == "local":
+        if any(option is not None for option in (base_url, token, headers, notebook_path)):
+            raise ValueError("Server options are incompatible with local mode")
         logger.debug(f"Creating local kernel session with kernel_name={kernel_name}")
         return create_session(
             SessionConfig(
                 mode="local",
                 kernel_name=kernel_name,
                 connection_file_name=connection_file,
+                allow_attached_interrupt=allow_attached_interrupt,
                 packer=packer,
                 startup_timeout=startup_timeout,
                 cwd=cwd,
@@ -79,7 +85,12 @@ def create_kernel(
                 transport_encryption=transport_encryption,
             )
         )
-    elif mode == "remote":
+    elif mode in ("remote", "server"):
+        if (
+            any(option is not None for option in (connection_file, packer, cwd, env, kernel_args))
+            or allow_attached_interrupt
+        ):
+            raise ValueError("Local kernel options are incompatible with server mode")
         if not base_url:
             logger.error("base_url required for remote mode")
             raise ValueError("base_url required for remote mode")
@@ -94,7 +105,9 @@ def create_kernel(
                     headers=headers,
                     kernel_name=kernel_name,
                     notebook_path=notebook_path,
+                    startup_timeout=startup_timeout,
                     max_output_bytes=max_output_bytes,
+                    max_message_bytes=max_message_bytes,
                     output_callback_timeout=output_callback_timeout,
                 ),
             )
@@ -112,6 +125,7 @@ def create_notebook_transport(
     base_url: str | None = None,
     token: str | None = None,
     headers: dict[str, str] | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
     # Collaboration options
     prefer_collab: bool = False,
     collaboration_mode: str | None = None,
@@ -166,7 +180,7 @@ def create_notebook_transport(
             collaboration_mode="disabled",
             local_autosave_delay=local_autosave_delay,
         )
-    elif mode == "remote":
+    elif mode in ("remote", "server"):
         if not base_url:
             logger.error("base_url required for remote mode")
             raise ValueError("base_url required for remote mode")
@@ -187,6 +201,7 @@ def create_notebook_transport(
             headers_json=headers_json,
             prefer_collab=prefer_collab,
             collaboration_mode=collaboration_mode,
+            max_message_bytes=max_message_bytes,
             create_if_missing=create_if_missing,
             local_autosave_delay=local_autosave_delay,
         )

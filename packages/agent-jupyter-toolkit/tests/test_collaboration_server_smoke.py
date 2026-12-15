@@ -30,7 +30,13 @@ async def test_two_collaboration_clients_converge():
     try:
         assert first.selected_transport == "collaboration"
         assert second.selected_transport == "collaboration"
-        await first.append_markdown_cell("# converged")
+        from agent_jupyter_toolkit.notebook import NotebookBuffer
+
+        staged = NotebookBuffer(first)
+        await staged.load()
+        staged.append_markdown_cell("# converged")
+        await staged.commit()
+        assert not staged.dirty
 
         for _attempt in range(30):
             cells = (await second.fetch()).get("cells", [])
@@ -98,6 +104,33 @@ async def test_two_collaboration_clients_merge_source_and_output_updates():
             await asyncio.sleep(0.1)
         else:
             pytest.fail("Collaborative source and output updates did not converge")
+    finally:
+        await second.stop()
+        await first.stop()
+
+
+@skip_collaboration
+async def test_large_collaboration_update_reaches_peer():
+    import uuid
+
+    options = dict(
+        mode="server",
+        path=f"large-{uuid.uuid4().hex}.ipynb",
+        base_url=os.environ["JAT_COLLAB_URL"],
+        token=os.getenv("JAT_COLLAB_TOKEN"),
+        collaboration_mode="required",
+        max_message_bytes=8 * 1024 * 1024,
+    )
+    first = create_notebook_transport(**options)
+    second = create_notebook_transport(**options)
+    try:
+        await first.start()
+        await second.start()
+        value = "a" * (5 * 1024 * 1024)
+        await first.update_metadata({"large": value})
+        async with asyncio.timeout(10):
+            while (await second.get_metadata()).get("large") != value:
+                await asyncio.sleep(0.1)
     finally:
         await second.stop()
         await first.stop()

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import keyword
 from typing import Any
 
 from ..kernel import Session as KernelSession
+from ..kernel.python_helper import PythonHelperError, run_python_helper
 
 _MAX_IMPORT_BYTES = 512 * 1024
 _RECEIPT_PREFIX = "_ajt_table_import_"
@@ -16,9 +16,9 @@ _RECEIPT_PREFIX = "_ajt_table_import_"
 # The private exec namespace keeps decoded rows out of kernel globals. The only
 # successful namespace mutation installs both the frame and its receipt.
 _IMPORT = """
-import base64
-import json
 import weakref
+
+name, key, fingerprint = inputs["name"], inputs["key"], inputs["fingerprint"]
 
 def apply():
     saved = namespace.get(key)
@@ -38,7 +38,7 @@ def apply():
     except ImportError:
         return {"ok": False, "error_code": "pandas_required"}
 
-    table = json.loads(base64.b64decode(payload))
+    table = inputs["table"]
     frame = DataFrame.from_records(table["rows"], columns=table["columns"])
     frame.attrs["notebook_import"] = table["metadata"]
     receipt = {
@@ -48,7 +48,7 @@ def apply():
     namespace.update({name: frame, key: (fingerprint, weakref.ref(frame), receipt)})
     return receipt
 
-print(json.dumps(apply()))
+result = apply()
 """
 
 
@@ -96,22 +96,21 @@ async def import_table(
     operation = json.dumps([notebook_key, operation_id]).encode("utf-8")
     key = _RECEIPT_PREFIX + hashlib.sha256(operation).hexdigest()
     fingerprint = hashlib.sha256(name.encode("utf-8") + b"\0" + body).hexdigest()
-    payload = base64.b64encode(body).decode("ascii")
-    code = (
-        f"exec({_IMPORT!r}, {{'namespace': globals(), 'key': {key!r}, "
-        f"'fingerprint': {fingerprint!r}, 'name': {name!r}, 'payload': {payload!r}}})"
-    )
     try:
-        result = await kernel.execute(code, timeout=45, store_history=False, stop_on_error=False)
-    except Exception:
-        return {"ok": False, "error_code": "execution_unconfirmed"}
-    if result.timed_out or result.outcome == "unknown":
-        return {"ok": False, "error_code": "execution_unconfirmed"}
-    if result.status != "ok":
+        receipt = await run_python_helper(
+            kernel,
+            _IMPORT,
+            inputs={
+                "name": name,
+                "key": key,
+                "fingerprint": fingerprint,
+                "table": json.loads(body),
+            },
+            timeout=45,
+        )
+    except PythonHelperError:
         return {"ok": False, "error_code": "execution_failed"}
-    try:
-        receipt = json.loads(result.stdout)
-    except (TypeError, ValueError):
+    except Exception:
         return {"ok": False, "error_code": "execution_unconfirmed"}
     expected = {"ok": True, "table": name, "row_count": len(rows), "column_count": len(columns)}
     if receipt == expected:

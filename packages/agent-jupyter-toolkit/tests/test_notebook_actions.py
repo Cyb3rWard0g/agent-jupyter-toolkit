@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -137,6 +138,9 @@ async def test_real_kernel_reuses_state_and_preserves_cell_ids(tmp_path):
         cell = await actions.invoke("cell_read_by_id", {"cell_id": second["cell_id"]})
         assert cell["cell"]["source"] == "print(answer * 2)"
         assert (await actions.invoke("variable_get", {"name": "answer"}))["value"] == 21
+        await actions.variable_set("nothing", None)
+        assert (await actions.variable_get("nothing"))["ok"] is True
+        assert (await actions.variable_get("missing"))["ok"] is False
 
 
 @pytest.mark.asyncio
@@ -188,3 +192,34 @@ async def test_table_import_replays_and_rejects_conflicts(tmp_path):
         await workspace.get(path).kernel.execute("del alerts")
         assert (await actions.invoke("import_table", args))["error_code"] == "table_unavailable"
         assert marker not in (tmp_path / "imports.ipynb").read_text()
+
+
+@pytest.mark.asyncio
+async def test_identity_edit_does_not_resolve_a_stale_index(tmp_path):
+    from agent_jupyter_toolkit.notebook.transports.local_file import LocalFileDocumentTransport
+
+    doc = LocalFileDocumentTransport(str(tmp_path / "order.ipynb"))
+    await doc.start()
+    try:
+        _, a = await doc.append_code_cell_with_id("a")
+        _, b = await doc.append_code_cell_with_id("b")
+        original = doc.resolve_cell_index
+
+        async def reorder(key):
+            position = await original(key)
+            await doc.move_cell(0, 1)
+            return position
+
+        doc.resolve_cell_index = reorder
+        actions = NotebookActions(SimpleNamespace(get=lambda _: SimpleNamespace(doc=doc)))
+        assert (await actions.cell_source_set_by_id(a, "edited"))["ok"]
+        conflict = await actions.invoke(
+            "cell_source_set_by_id", {"cell_id": a, "source": "overwrite", "expected_source": "a"}
+        )
+        assert not conflict["ok"]
+        assert (await doc.get_cell_by_id(a))["source"] == "edited"
+        assert (await doc.get_cell_by_id(b))["source"] == "b"
+        assert await doc.move_cell_by_id(b, before_cell_id=a) == (1, 0)
+        assert await doc.delete_cell_by_id(a) == 1
+    finally:
+        await doc.stop()

@@ -130,6 +130,14 @@ class Session:
         """Send a Debug Adapter Protocol request when the kernel supports it."""
         return await self._transport.debug(request)
 
+    async def debug_events(self) -> dict:
+        """Subscribe to debugger events and consume the pending batch.
+
+        Start polling before execution or send a DAP initialize request first.
+        A batch contains events and the count dropped since the previous poll.
+        """
+        return await self._transport.debug_events()
+
     async def create_subshell(self) -> str:
         """Create a subshell when advertised by the kernel."""
         return await self._transport.create_subshell()
@@ -259,6 +267,22 @@ class Session:
         """
         return await self._transport.kernel_info()
 
+    async def notebook_metadata(self) -> dict:
+        """Build notebook metadata from the running kernel and its selected spec."""
+        info = await self.kernel_info()
+        metadata = {}
+        language = info.language_info
+        if language.get("name"):
+            metadata["language_info"] = dict(language)
+        manager = self.kernel_manager
+        name = manager.kernel_name if manager else getattr(self._transport, "kernel_name", None)
+        if name:
+            spec = {"name": name, "display_name": manager.kernel_display_name if manager else name}
+            if language.get("name"):
+                spec["language"] = language["name"]
+            metadata["kernelspec"] = spec
+        return metadata
+
     def session_info(self) -> SessionInfo:
         """Return kernel identity and resource ownership without credentials."""
         manager = self.kernel_manager
@@ -308,12 +332,42 @@ def create_session(config: SessionConfig | None = None) -> Session:
     """
     if config is None:
         config = SessionConfig()
-    if config.mode == "server":
+    if config.mode not in ("local", "server", "remote"):
+        raise ValueError(f"Unknown kernel mode: {config.mode!r}")
+    if config.mode in ("server", "remote"):
         validate_transport_encryption(config.transport_encryption, local=False)
         if not config.server:
             raise ValueError("Server mode requires a ServerConfig")
+        if (
+            any(
+                option is not None
+                for option in (
+                    config.cwd,
+                    config.env,
+                    config.connection_file_name,
+                    config.packer,
+                    config.manager_factory,
+                )
+            )
+            or config.kernel_args
+            or config.allow_attached_interrupt
+        ):
+            raise ValueError("Local kernel options are incompatible with server mode")
+        defaults = SessionConfig()
+        for field in (
+            "kernel_name",
+            "startup_timeout",
+            "max_output_bytes",
+            "output_callback_timeout",
+        ):
+            if getattr(config, field) != getattr(defaults, field):
+                raise ValueError(f"Specify remote {field} on ServerConfig")
         transport = ServerTransport(config.server)
     else:
+        if config.server is not None:
+            raise ValueError("Local mode cannot use ServerConfig")
+        if config.allow_attached_interrupt and not config.connection_file_name:
+            raise ValueError("allow_attached_interrupt requires a connection file")
         transport = LocalTransport(
             kernel_name=config.kernel_name,
             connection_file_name=config.connection_file_name,
@@ -326,5 +380,6 @@ def create_session(config: SessionConfig | None = None) -> Session:
             output_callback_timeout=config.output_callback_timeout,
             transport_encryption=config.transport_encryption,
             manager_factory=config.manager_factory,
+            allow_attached_interrupt=config.allow_attached_interrupt,
         )
     return Session(transport)

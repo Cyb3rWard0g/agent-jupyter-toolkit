@@ -14,7 +14,7 @@ A Python toolkit for building agent tools that interact with Jupyter kernels and
 - **Kernel introspection** — tab-completion, object inspection, code-completeness checks, and execution history retrieval
 - **Kernel control** — interrupt/restart, query metadata, and capability-gated debugger and subshell workflows
 - **Ownership-aware lifecycle** — normal shutdown preserves attached/borrowed kernels
-- **Variable management** — inspect and set strict JSON values through base64-encoded payloads
+- **Variable management** — inspect and set strict JSON values through silent Python kernel requests
 - **Extensible hooks** — pre/post execution and output hooks for instrumentation
 
 ### Notebook
@@ -179,6 +179,7 @@ For server-backed and notebook scenarios, see the [quickstarts/](quickstarts/) d
 | Method | Description |
 |---|---|
 | `execute(code, *, timeout, output_callback, ...)` | Execute code with optional streaming callbacks |
+| `debug_events()` | Subscribe and read pending debugger events with overflow reporting |
 | `debug(request)` | Send a DAP request when the kernel advertises debugger support |
 | `create_subshell()` / `list_subshells()` / `delete_subshell()` | Manage advertised kernel subshells |
 | `interrupt()` | Send SIGINT to cancel running execution |

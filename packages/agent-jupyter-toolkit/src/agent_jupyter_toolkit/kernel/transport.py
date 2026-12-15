@@ -85,6 +85,14 @@ class KernelTransport:
         """Send a Debug Adapter Protocol request to a capable kernel."""
         raise NotImplementedError
 
+    async def debug_events(self) -> dict:
+        """Subscribe to debugger events and consume the pending batch.
+
+        Start polling before execution or send a DAP initialize request first.
+        A batch contains events and the count dropped since the previous poll.
+        """
+        raise NotImplementedError
+
     async def create_subshell(self) -> str:
         """Create a kernel subshell and return its stable ID."""
         raise NotImplementedError

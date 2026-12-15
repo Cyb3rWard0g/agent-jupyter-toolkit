@@ -33,6 +33,7 @@ Example:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from copy import deepcopy
@@ -294,6 +295,39 @@ def validate_notebook(nb: nbformat.NotebookNode) -> None:
         raise
 
 
+def read_v4(content: dict[str, Any]) -> nbformat.NotebookNode:
+    """Decode wire-format v4 data without nbformat.read's implicit ID repairs."""
+    if not isinstance(content, dict) or content.get("nbformat") != 4:
+        raise ValueError("Expected a version 4 notebook")
+    node = nbformat.v4.to_notebook(deepcopy(content))
+    validate_notebook(node)
+    return node
+
+
+def read_local_notebook(path: Path) -> nbformat.NotebookNode:
+    """Keep legacy major-version conversion while validating v4 before any repair."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and raw.get("nbformat") in (1, 2, 3):
+        return nbformat.convert(nbformat.reader.reads(json.dumps(raw)), 4)
+    return read_v4(raw)
+
+
+def prepare_notebook_write(node: nbformat.NotebookNode) -> None:
+    """Upgrade a private working copy when the first edit needs stable cell IDs."""
+    if node.get("nbformat") != 4:
+        raise ValueError("Expected a version 4 notebook")
+    if node.get("nbformat_minor", 5) < 5:
+        # upgrade() assigns fresh IDs to every cell. Keep IDs already returned
+        # for new cells staged alongside older ones.
+        ids = [cell.get("id") for cell in node.cells]
+        nbformat.v4.upgrade(node)
+        node.metadata.pop("orig_nbformat_minor", None)
+        for cell, cell_id in zip(node.cells, ids, strict=True):
+            if cell_id is not None:
+                cell.id = cell_id
+    validate_notebook(node)
+
+
 def normalize_notebook(
     nb: nbformat.NotebookNode,
     *,
@@ -361,7 +395,7 @@ def load_notebook(path: Path) -> nbformat.NotebookNode:
     """
     p = ensure_allowed(path)
     try:
-        nb = nbformat.read(p, as_version=4)
+        nb = read_local_notebook(p)
         logger.info("Notebook loaded from %s", p)
         return nb
     except Exception as e:
@@ -395,7 +429,8 @@ def save_notebook(nb: nbformat.NotebookNode, path: Path, validate: bool = True) 
                 for out in cell["outputs"]
             ]
     if validate:
-        validate_notebook(nb)
+        nb = deepcopy(nb)
+        prepare_notebook_write(nb)
     atomic_write_notebook(nb, path)
 
 

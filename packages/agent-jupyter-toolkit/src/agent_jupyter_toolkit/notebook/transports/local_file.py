@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import uuid
@@ -22,9 +23,11 @@ from typing import Any
 import nbformat
 from nbformat.notebooknode import NotebookNode
 
+from ..cells import CellMove, cell_index
+from ..config import local_notebook_path
 from ..transport import NotebookDocumentTransport
 from ..types import CellDeletedError, CellSourceChangedError
-from ..utils import validate_notebook
+from ..utils import prepare_notebook_write, read_local_notebook, validate_notebook
 
 log = logging.getLogger(__name__)
 
@@ -98,10 +101,11 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             transport = LocalFileDocumentTransport("./notebooks/analysis.ipynb")
             ```
         """
-        self._path = Path(path)
+        self._path = local_notebook_path(path)
         self._autosave_delay = autosave_delay if autosave_delay and autosave_delay > 0 else None
         self._on_change: list[Callable[[dict[str, Any]], None]] = []
         self._dirty_nb: NotebookNode | None = None
+        self.last_modified: str | None = None
         self._pending_write: asyncio.Task | None = None
         self._lock = asyncio.Lock()
 
@@ -116,6 +120,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         Idempotent.
         """
         async with self._lock:
+            local_notebook_path(self._path)
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if not self._path.exists():
                 log.info("Creating new notebook at %s", self._path)
@@ -124,6 +129,10 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     async def stop(self) -> None:
         """Flush pending writes (if any)."""
+        await self.flush()
+
+    async def flush(self) -> None:
+        """Persist queued edits immediately, retaining them on failure."""
         async with self._lock:
             await self._flush_pending_write()
 
@@ -132,17 +141,36 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         return True
 
     async def fetch(self) -> dict[str, Any]:
-        """
-        Read and return the notebook as a plain nbformat-like dict.
-
-        Notes:
-            nbformat.read(..., as_version=4) returns a NotebookNode (dict-like).
-            We JSON round-trip to convert nested NotebookNodes into plain dict/list
-            so callers (and other transports) see a consistent JSON-serializable shape.
-        """
+        """Return a snapshot of the current notebook and record its revision."""
         async with self._lock:
-            nb = self._load_nb()  # NotebookNode
-            return _plain_notebook(nb)
+            snapshot = nbformat.v4.writes(self._load_nb(), split_lines=False)
+            self.last_modified = hashlib.sha256(snapshot.encode()).hexdigest()
+            return json.loads(snapshot)
+
+    async def save_snapshot(self, content: dict[str, Any], expected_revision: str | None) -> None:
+        """Commit buffered edits immediately, even if ordinary writes are debounced."""
+        node = nbformat.v4.to_notebook(deepcopy(content))
+        prepare_notebook_write(node)
+        async with self._lock:
+            try:
+                current = nbformat.v4.writes(self._load_nb(), split_lines=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "Notebook disappeared since load. Reload before saving."
+                ) from exc
+            if hashlib.sha256(current.encode()).hexdigest() != expected_revision:
+                raise RuntimeError("Notebook changed since load. Reload before saving.")
+            # No await between verification and atomic replacement. A pending
+            # autosave is already included in the loaded snapshot.
+            self._atomic_write(node)
+            self._dirty_nb = None
+            if self._pending_write:
+                self._pending_write.cancel()
+                self._pending_write = None
+            snapshot = nbformat.v4.writes(node, split_lines=False)
+            self.last_modified = hashlib.sha256(snapshot.encode()).hexdigest()
+        for cb in self._on_change:
+            cb({"op": "save"})
 
     async def get_cell(self, index: int) -> dict[str, Any]:
         """Return the cell at *index* as a plain dict.
@@ -156,7 +184,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             nb = self._load_nb()
             if index < 0 or index >= len(nb.cells):
                 raise IndexError(f"get_cell: index {index} out of range 0..{len(nb.cells) - 1}")
-            return _normalize_multiline(json.loads(json.dumps(dict(nb.cells[index]))))
+            return json.loads(json.dumps(nb.cells[index]))
 
     async def cell_count(self) -> int:
         """Return the number of cells in the notebook."""
@@ -178,7 +206,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         """
         Overwrite the notebook with the provided nbformat-like dict.
         """
-        nb = nbformat.from_dict(content)
+        nb = nbformat.v4.to_notebook(deepcopy(content))
         async with self._lock:
             await self._queue_write(nb)
         for cb in self._on_change:
@@ -441,18 +469,20 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         return matched_index
 
     async def delete_cell(self, index: int) -> None:
-        """
-        Delete the cell at `index`.
-        Raises IndexError if out of range.
-        """
+        await self._delete_cell(index)
+
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        return await self._delete_cell(cell_id)
+
+    async def _delete_cell(self, target: int | str) -> int:
         async with self._lock:
             nb = self._load_nb()
-            if index < 0 or index >= len(nb.cells):
-                raise IndexError(f"delete_cell: index {index} out of range 0..{len(nb.cells) - 1}")
+            index = cell_index(nb.cells, target)
             del nb.cells[index]
             await self._queue_write(nb)
         for cb in self._on_change:
             cb({"op": "cells-mutated", "kind": "delete", "index": index})
+        return index
 
     # ---------- cell addressing by ID ----------
 
@@ -538,23 +568,24 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
     # ---------- cell reordering ----------
 
     async def move_cell(self, from_index: int, to_index: int) -> None:
-        """Move the cell at *from_index* to *to_index*.
+        await self._move_cell(CellMove(from_index, to_index))
 
-        The cell is removed from its current position and re-inserted so that
-        it occupies *to_index* in the resulting list.
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await self._move_cell(CellMove(cell_id, to_index, before_cell_id, after_cell_id))
 
-        Raises:
-            IndexError: if either index is out of range ``[0..len-1]``.
-        """
+    async def _move_cell(self, operation: CellMove) -> tuple[int, int]:
         async with self._lock:
             nb = self._load_nb()
-            n = len(nb.cells)
-            if from_index < 0 or from_index >= n:
-                raise IndexError(f"move_cell: from_index {from_index} out of range 0..{n - 1}")
-            if to_index < 0 or to_index >= n:
-                raise IndexError(f"move_cell: to_index {to_index} out of range 0..{n - 1}")
+            from_index, to_index = operation.indices(nb.cells)
             if from_index == to_index:
-                return
+                return from_index, to_index
             cell = nb.cells.pop(from_index)
             nb.cells.insert(to_index, cell)
             await self._queue_write(nb)
@@ -569,6 +600,8 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
                 }
             )
 
+        return from_index, to_index
+
     def on_change(self, cb: Callable[[dict[str, Any]], None]) -> None:
         """
         Register a callback invoked after `save()` or a cell mutation.
@@ -578,7 +611,8 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     def _read_nb(self) -> NotebookNode:
         """Centralized reader (nbformat v4)."""
-        return nbformat.read(self._path, as_version=4)
+        local_notebook_path(self._path)
+        return read_local_notebook(self._path)
 
     def _load_nb(self) -> NotebookNode:
         """Return the working notebook (dirty buffer wins)."""
@@ -586,12 +620,12 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
 
     async def _queue_write(self, nb: NotebookNode) -> None:
         """Persist immediately or debounce writes based on autosave_delay."""
-        validate_notebook(nb)
-        self._dirty_nb = nb
+        prepare_notebook_write(nb)
         if self._autosave_delay is None:
             self._atomic_write(nb)
-            self._dirty_nb = None
             return
+
+        self._dirty_nb = nb
 
         if self._pending_write and not self._pending_write.done():
             self._pending_write.cancel()
@@ -605,8 +639,13 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
         nb = self._dirty_nb
         if nb is None:
             return
-        self._atomic_write(nb)
-        self._dirty_nb = None
+        try:
+            self._atomic_write(nb)
+        except Exception:
+            # The next edit or stop() retries this snapshot and reports persistent errors.
+            log.exception("Background notebook save failed for %s", self._path)
+        else:
+            self._dirty_nb = None
 
     async def _flush_pending_write(self) -> None:
         if self._pending_write and not self._pending_write.done():
@@ -626,6 +665,7 @@ class LocalFileDocumentTransport(NotebookDocumentTransport):
             - write to a temporary file in the same directory
             - replace the target path in a single operation
         """
+        local_notebook_path(self._path)
         validate_notebook(nb)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp_name: str | None = None
@@ -665,22 +705,3 @@ def _set_outputs(
         for output in outputs
     ]
     cell["execution_count"] = execution_count
-
-
-def _normalize_multiline(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    source = value.get("source")
-    if isinstance(source, list):
-        value["source"] = "".join(str(part) for part in source)
-    if value.get("output_type") == "stream" and isinstance(value.get("text"), list):
-        value["text"] = "".join(str(part) for part in value["text"])
-    for cell in value.get("cells", []) if isinstance(value.get("cells"), list) else []:
-        _normalize_multiline(cell)
-    for output in value.get("outputs", []) if isinstance(value.get("outputs"), list) else []:
-        _normalize_multiline(output)
-    return value
-
-
-def _plain_notebook(nb: NotebookNode) -> dict[str, Any]:
-    return _normalize_multiline(json.loads(nbformat.writes(nb, version=4)))

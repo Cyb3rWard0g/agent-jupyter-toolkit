@@ -47,7 +47,10 @@ jobs:
       - name: Start isolated Jupyter Server
         run: |
           mkdir -p "$RUNNER_TEMP/jat-server-root" "$RUNNER_TEMP/jat-jupyter-data"
-          JUPYTER_DATA_DIR="$RUNNER_TEMP/jat-jupyter-data" uv run --no-sync jupyter server \
+          # Keep the background process independent of uv's cache lock. Capture
+          # the server PID itself so cleanup can stop it before setup-uv prunes.
+          export PATH="$PWD/.venv/bin:$PATH"
+          JUPYTER_DATA_DIR="$RUNNER_TEMP/jat-jupyter-data" .venv/bin/python -m jupyter_server \
             --no-browser \
             --IdentityProvider.token=jat-token \
             --ServerApp.ip=127.0.0.1 \
@@ -55,8 +58,10 @@ jobs:
             --ServerApp.port=8899 \
             --ServerApp.port_retries=0 \
             >"$RUNNER_TEMP/jat-server.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/jat-server.pid"
-          for attempt in $(seq 1 30); do
+          pid=$!
+          echo "$pid" > "$RUNNER_TEMP/jat-server.pid"
+          for _ in {1..30}; do
+            kill -0 "$pid" 2>/dev/null || break
             if curl --fail --silent --max-time 2 "http://127.0.0.1:8899/api/status?token=jat-token" >/dev/null; then
               exit 0
             fi
@@ -91,6 +96,16 @@ jobs:
         if: always()
         run: |
           if test -f "$RUNNER_TEMP/jat-server.pid"; then
-            kill "$(cat "$RUNNER_TEMP/jat-server.pid")" || true
+            pid=$(cat "$RUNNER_TEMP/jat-server.pid")
+            kill "$pid" 2>/dev/null || true
+            for _ in {1..30}; do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/jat-server.log"
+              echo "Jupyter Server did not exit after SIGTERM" >&2
+              exit 1
+            fi
           fi
           cat "$RUNNER_TEMP/jat-server.log" || true

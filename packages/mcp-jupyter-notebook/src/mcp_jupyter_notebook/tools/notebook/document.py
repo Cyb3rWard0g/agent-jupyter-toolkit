@@ -12,8 +12,6 @@ from mcp_jupyter_notebook._mcp import Context, FastMCP
 from .common import (
     get_manager,
     get_session,
-    move_after_index,
-    move_before_index,
     shared_action,
 )
 
@@ -170,10 +168,14 @@ def register_document_tools(
         source: str,
         ctx: Context,
         notebook_path: str | None = None,
+        expected_source: str | None = None,
     ) -> dict[str, Any]:
         await ctx.info(f"Updating source for cell {cell_id}")
         return await NotebookActions(get_manager(ctx)).cell_source_set_by_id(
-            cell_id=cell_id, source=source, notebook_path=notebook_path
+            cell_id=cell_id,
+            source=source,
+            notebook_path=notebook_path,
+            expected_source=expected_source,
         )
 
     @mcp.tool(
@@ -238,8 +240,7 @@ def register_document_tools(
         session = get_session(ctx, notebook_path)
         await ctx.info(f"Deleting cell {cell_id}")
         try:
-            cell_index = await session.doc.resolve_cell_index(cell_id)
-            await session.doc.delete_cell(cell_index)
+            cell_index = await session.doc.delete_cell_by_id(cell_id)
             return {"ok": True, "cell_id": cell_id, "deleted_index": cell_index}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -264,8 +265,7 @@ def register_document_tools(
         session = get_session(ctx, notebook_path)
         await ctx.info(f"Moving cell {cell_id} to index {to_index}")
         try:
-            from_index = await session.doc.resolve_cell_index(cell_id)
-            await session.doc.move_cell(from_index, to_index)
+            from_index, to_index = await session.doc.move_cell_by_id(cell_id, to_index)
             return {
                 "ok": True,
                 "cell_id": cell_id,
@@ -295,11 +295,9 @@ def register_document_tools(
         session = get_session(ctx, notebook_path)
         await ctx.info(f"Moving cell {cell_id} before {before_cell_id}")
         try:
-            from_index = await session.doc.resolve_cell_index(cell_id)
-            anchor_index = await session.doc.resolve_cell_index(before_cell_id)
-            to_index = move_before_index(from_index, anchor_index)
-            if from_index != to_index:
-                await session.doc.move_cell(from_index, to_index)
+            from_index, to_index = await session.doc.move_cell_by_id(
+                cell_id, before_cell_id=before_cell_id
+            )
             return {
                 "ok": True,
                 "cell_id": cell_id,
@@ -330,11 +328,9 @@ def register_document_tools(
         session = get_session(ctx, notebook_path)
         await ctx.info(f"Moving cell {cell_id} after {after_cell_id}")
         try:
-            from_index = await session.doc.resolve_cell_index(cell_id)
-            anchor_index = await session.doc.resolve_cell_index(after_cell_id)
-            to_index = move_after_index(from_index, anchor_index)
-            if from_index != to_index:
-                await session.doc.move_cell(from_index, to_index)
+            from_index, to_index = await session.doc.move_cell_by_id(
+                cell_id, after_cell_id=after_cell_id
+            )
             return {
                 "ok": True,
                 "cell_id": cell_id,

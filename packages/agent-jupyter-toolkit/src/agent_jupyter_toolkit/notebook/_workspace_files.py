@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -10,6 +11,8 @@ from urllib.parse import quote
 
 import aiohttp
 import nbformat
+
+from .config import local_notebook_path
 
 log = logging.getLogger(__name__)
 
@@ -20,11 +23,13 @@ IsOpen = Callable[[str], bool]
 class WorkspaceFileBackend(Protocol):
     """Storage operations needed by a notebook workspace."""
 
-    async def ensure_notebook(self, path: str) -> None: ...
+    async def ensure_notebook(self, path: str) -> bool: ...
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen
     ) -> list[NotebookInfo]: ...
+
+    async def validate_delete(self, path: str) -> bool: ...
 
     async def delete_notebook(self, path: str) -> bool: ...
 
@@ -32,24 +37,31 @@ class WorkspaceFileBackend(Protocol):
 class LocalWorkspaceFiles:
     """Discover, create, and delete notebooks on the local filesystem."""
 
-    async def ensure_notebook(self, path: str) -> None:
-        notebook_path = Path(path)
+    async def ensure_notebook(self, path: str) -> bool:
+        notebook_path = local_notebook_path(path)
         if notebook_path.exists():
-            return
-        log.info("Creating new notebook: %s", notebook_path)
+            return False
         notebook_path.parent.mkdir(parents=True, exist_ok=True)
-        nbformat.write(nbformat.v4.new_notebook(), str(notebook_path))
+        try:
+            with notebook_path.open("x", encoding="utf-8") as stream:
+                nbformat.write(nbformat.v4.new_notebook(), stream)
+        except FileExistsError:
+            return False
+        log.info("Created notebook: %s", notebook_path)
+        return True
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen
     ) -> list[NotebookInfo]:
-        root = Path(directory).resolve()
+        root = local_notebook_path(directory)
         if not root.is_dir():
             return []
 
         pattern = "**/*.ipynb" if recursive else "*.ipynb"
         results: list[NotebookInfo] = []
         for path in sorted(root.glob(pattern)):
+            if path.is_symlink() or not path.is_file():
+                continue
             relative = (
                 str(path.relative_to(Path.cwd())) if path.is_relative_to(Path.cwd()) else str(path)
             )
@@ -62,17 +74,42 @@ class LocalWorkspaceFiles:
             )
         return results
 
+    async def validate_delete(self, path: str) -> bool:
+        target = local_notebook_path(path, deleting=True)
+        if not target.exists():
+            return False
+        if not target.is_file():
+            raise ValueError("Deletion requires a regular notebook file")
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("nbformat"), int):
+            raise ValueError("Invalid notebook document")
+        cells = "cells" if doc["nbformat"] >= 4 else "worksheets"
+        if not isinstance(doc.get(cells), list) or not isinstance(doc.get("metadata"), dict):
+            raise ValueError("Invalid notebook document")
+        return True
+
     async def delete_notebook(self, path: str) -> bool:
-        notebook_path = Path(path).resolve()
-        if not notebook_path.exists():
-            log.debug("Local notebook already absent: %s", notebook_path)
+        if not await self.validate_delete(path):
             return True
+        notebook_path = local_notebook_path(path, deleting=True)
         try:
-            notebook_path.unlink()
+            notebook_path.unlink(missing_ok=True)
         except OSError as exc:
             raise RuntimeError(f"Failed to delete {notebook_path}: {exc}") from exc
         log.info("Deleted local notebook: %s", notebook_path)
         return True
+
+
+def server_delete_path(path: str) -> str:
+    """Reject ambiguous Contents paths before normalizing the workspace key."""
+    path = path.strip("/")
+    if (
+        not path.lower().endswith(".ipynb")
+        or "\\" in path
+        or any(part in {"", ".", ".."} for part in path.split("/"))
+    ):
+        raise ValueError("Deletion requires an unambiguous .ipynb path")
+    return path
 
 
 class ServerWorkspaceFiles:
@@ -90,9 +127,9 @@ class ServerWorkspaceFiles:
         if token:
             self._headers["Authorization"] = f"Token {token}"
 
-    async def ensure_notebook(self, path: str) -> None:
+    async def ensure_notebook(self, path: str) -> bool:
         # The document transport owns remote creation and its startup checks.
-        return None
+        return False
 
     async def list_notebooks(
         self, directory: str, recursive: bool, is_open: IsOpen
@@ -103,7 +140,22 @@ class ServerWorkspaceFiles:
             await self._fetch_contents(session, path, results, recursive, is_open)
         return results
 
+    async def validate_delete(self, path: str) -> bool:
+        url = self._contents_url(server_delete_path(path))
+        async with aiohttp.ClientSession(headers=self._headers) as session:
+            async with session.get(url, params={"content": "0"}) as response:
+                if response.status == 404:
+                    return False
+                if response.status != 200:
+                    await self._raise_response_error("GET", url, response)
+                model = await response.json()
+                if model.get("type") != "notebook":
+                    raise ValueError("Contents target is not a notebook")
+                return True
+
     async def delete_notebook(self, path: str) -> bool:
+        if not await self.validate_delete(path):
+            return True
         url = self._contents_url(path)
         async with aiohttp.ClientSession(headers=self._headers) as session:
             async with session.delete(url) as response:

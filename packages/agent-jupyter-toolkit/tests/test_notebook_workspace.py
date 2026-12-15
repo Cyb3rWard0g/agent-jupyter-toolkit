@@ -227,6 +227,10 @@ async def test_local_workspace_switching_keeps_kernel_state_and_saved_notebooks(
     for path, expected in [("analysis.ipynb", "10"), ("report.ipynb", "99")]:
         notebook = nbformat.read(tmp_path / path, as_version=4)
         assert notebook.cells[-1].outputs[0].text.strip() == expected
+        assert notebook.metadata.kernelspec.name == "python3"
+        assert notebook.metadata.kernelspec.display_name
+        assert notebook.metadata.language_info.name == "python"
+        assert notebook.metadata.language_info.version
 
 
 @pytest.mark.asyncio
@@ -342,6 +346,7 @@ async def test_open_waits_until_delete_finishes(monkeypatch):
         return True
 
     monkeypatch.setattr(manager, "_build_session", build)
+    monkeypatch.setattr(manager._file_backend, "validate_delete", AsyncMock(return_value=True))
     monkeypatch.setattr(manager._file_backend, "delete_notebook", delete_file)
     await manager.open("delete-race.ipynb")
     deleting = asyncio.create_task(manager.delete("delete-race.ipynb"))
@@ -639,15 +644,21 @@ async def test_server_delete_uses_encoded_contents_path(monkeypatch):
         NotebookWorkspaceConfig(mode="server", base_url="https://jupyter.example.test/base")
     )
     url = "https://jupyter.example.test/base/api/contents/project%20%231/report%3F.ipynb"
-    client = FakeClientSession({("DELETE", url): FakeResponse(204)})
+    client = FakeClientSession(
+        {
+            ("GET", url): FakeResponse(200, data={"type": "notebook"}),
+            ("DELETE", url): FakeResponse(204),
+        }
+    )
     monkeypatch.setattr(workspace_files.aiohttp, "ClientSession", lambda **kwargs: client)
 
     assert await manager.delete("/project #1/report?.ipynb/") is True
-    assert client.requests == [("DELETE", url, None)]
+    assert client.requests == [("GET", url, {"content": "0"}), ("DELETE", url, None)]
 
 
 @pytest.mark.asyncio
 async def test_local_workspace_creates_lists_and_deletes_notebook(tmp_path, monkeypatch):
+    monkeypatch.setenv("JAT_NOTEBOOK_ALLOWLIST", str(tmp_path))
     manager = NotebookWorkspace()
     notebook_path = tmp_path / "local workspace.ipynb"
     session = SimpleNamespace(start=AsyncMock(), stop=AsyncMock(), doc=SimpleNamespace())
@@ -666,3 +677,76 @@ async def test_local_workspace_creates_lists_and_deletes_notebook(tmp_path, monk
     assert await manager.delete(str(notebook_path)) is True
     assert not notebook_path.exists()
     session.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_local_delete_validates_requested_file_before_closing(
+    workspace, tmp_path, monkeypatch
+):
+    root = tmp_path / "allowed"
+    root.mkdir()
+    monkeypatch.setenv("JAT_NOTEBOOK_ALLOWLIST", f"{root},")
+    path = root / "keep.ipynb"
+    session = await workspace.open(str(path))
+    alias = root / "alias.ipynb"
+    alias.symlink_to(path)
+    for target in (alias, root / "note.txt", root / "folder"):
+        with pytest.raises(ValueError):
+            await workspace.delete(str(target))
+    assert alias.is_symlink() and path.is_file()
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="Invalid notebook"):
+        await workspace.delete(str(path))
+    assert path.exists()
+    session.stop.assert_not_awaited()
+    assert await workspace.delete(str(root / "missing.ipynb"))
+    outside = tmp_path / "outside.ipynb"
+    for call in (workspace.open, workspace.delete, workspace.list_notebook_files):
+        with pytest.raises(PermissionError):
+            await call(str(outside))
+    assert not outside.exists()
+    await workspace.close_all()
+
+
+@pytest.mark.asyncio
+async def test_local_delete_defaults_to_current_directory(tmp_path, monkeypatch):
+    monkeypatch.delenv("JAT_NOTEBOOK_ALLOWLIST", raising=False)
+    root = tmp_path / "cwd"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    with pytest.raises(PermissionError):
+        await NotebookWorkspace().delete("../other.ipynb")
+
+
+@pytest.mark.asyncio
+async def test_remote_delete_checks_contents_type_and_path(monkeypatch):
+    manager = NotebookWorkspace(NotebookWorkspaceConfig(mode="server", base_url="https://test"))
+    url = "https://test/api/contents/test.ipynb"
+    client = FakeClientSession({("GET", url): FakeResponse(200, data={"type": "directory"})})
+    monkeypatch.setattr(workspace_files.aiohttp, "ClientSession", lambda **kwargs: client)
+    for path in ("file.txt", "a/../test.ipynb", "a//test.ipynb", r"a\test.ipynb"):
+        with pytest.raises(ValueError):
+            await manager.delete(path)
+    assert not client.requests
+    with pytest.raises(ValueError, match="not a notebook"):
+        await manager.delete("test.ipynb")
+    client.responses["GET", url] = FakeResponse(404)
+    assert await manager.delete("test.ipynb")
+    assert client.requests == [("GET", url, {"content": "0"})] * 2
+
+
+@pytest.mark.asyncio
+async def test_relative_kernel_cwd_preserves_existing_metadata(tmp_path):
+    import nbformat
+
+    path = tmp_path / "analysis.ipynb"
+    original = {"kernelspec": {"name": "existing", "display_name": "My kernel"}}
+    nbformat.write(nbformat.v4.new_notebook(metadata=original), path)
+    (tmp_path / "note.txt").write_text("local")
+    async with NotebookWorkspace(NotebookWorkspaceConfig(notebook_cwd=True)) as workspace:
+        session = await workspace.open(str(path))
+        _, result = await session.append_and_run(
+            "from pathlib import Path\nprint(Path('note.txt').read_text())"
+        )
+        assert result.stdout.strip() == "local"
+        assert await session.doc.get_metadata() == original

@@ -12,9 +12,10 @@ passed to `create_session()`:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `mode` | `str` | `"local"` | `"local"` or `"server"` |
+| `mode` | `str` | `"local"` | `"local"`, `"server"` or the `"remote"` alias |
 | `kernel_name` | `str` | `"python3"` | Kernel spec to spawn |
 | `connection_file_name` | `str \| None` | `None` | Attach to existing kernel (local mode) |
+| `allow_attached_interrupt` | `bool` | `False` | Opt in to a control interrupt that affects all clients. Windows IPykernel requires the owning session. |
 | `packer` | `str \| None` | `None` | Serializer name (`"json"`, `"orjson"`) |
 | `startup_timeout` | `float` | `60.0` | Seconds to wait for local kernel readiness |
 | `cwd` | `str \| None` | `None` | Working directory for a newly launched local kernel |
@@ -48,9 +49,18 @@ WebSocket traffic.
 | `kernel_name` | `str` | `"python3"` | Kernel to create on the server |
 | `notebook_path` | `str \| None` | `None` | Bind kernel to a specific notebook via Sessions API |
 | `request_timeout` | `float` | `30.0` | Timeout for server control requests |
-| `startup_timeout` | `float` | `60.0` | Timeout for restart/readiness checks |
+| `startup_timeout` | `float` | `60.0` | Deadline for initial connection and restart readiness |
+| `max_message_bytes` | `int` | `75497472` | Maximum incoming WebSocket message size (72 MiB) |
 | `max_output_bytes` | `int \| None` | `52428800` | Visible output budget; `None` disables the limit |
 | `output_callback_timeout` | `float \| None` | `30.0` | Per-callback delivery limit; `None` disables it |
+
+The server transport sends authentication in headers. Proxies must forward
+those headers on WebSocket upgrades. Message limits apply before the visible
+output budget. Server execution rejects `allow_stdin=True` because the client
+cannot answer prompts.
+
+Use `ServerConfig` for remote kernel settings when constructing `SessionConfig`
+directly. The `create_kernel` factory forwards these settings for you.
 
 ### Example
 
@@ -85,8 +95,8 @@ requirements](../mcp-server/configuration.md#saved-notebook-datasets).
 
 ## Notebook Environment Variables
 
-The notebook subsystem reads several environment variables at import time
-via the `Config` dataclass in `notebook.config`:
+The local workspace and file transport check configured roots when accessing
+a path. The standalone `ensure_allowed` helpers read the environment at import.
 
 ### `JAT_NOTEBOOK_ALLOWLIST`
 
@@ -97,11 +107,14 @@ operations. Paths are resolved to absolute form.
 export JAT_NOTEBOOK_ALLOWLIST="/home/user/notebooks,/tmp/scratch"
 ```
 
-- If unset, defaults to the **current working directory**
-- Both files and directories can be specified
-- Non-existent paths are allowed (for files that will be created)
-- All local file transport operations validate paths against this list
-- Paths outside the allowlist raise `PermissionError`
+Explicit roots restrict workspace opens, file transport reads and writes,
+directory listings and deletes. They can name a file or directory. Paths outside
+those roots raise `PermissionError`. An empty entry adds no directory.
+
+With no setting, SDK callers can open explicit paths anywhere their account
+can access. Local deletion and the standalone path helpers default to the
+current working directory. Set the variable before starting an agent to
+restrict all workspace operations.
 
 ### `JAT_NOTEBOOK_TIMEOUT`
 
@@ -130,12 +143,13 @@ export JAT_NOTEBOOK_KERNEL_PREWARM="import pandas as pd; import numpy as np"
 
 ## Notebook Transport Configuration
 
-The `make_document_transport()` factory and `create_notebook_transport()` utility
-accept these parameters:
+The table describes `make_document_transport()`. Use `mode="none"` for
+execution without a document. The `create_notebook_transport()` utility takes
+a single `path` argument and accepts `base_url` and `headers` in server mode.
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `mode` | `str` | `"local"` or `"server"` |
+| `mode` | `str` | `"local"`, `"server"` or the `"remote"` alias |
 | `local_path` | `str` | Filesystem path for local mode |
 | `remote_base` | `str` | Server URL for remote mode |
 | `remote_path` | `str` | Notebook path on server |
@@ -144,6 +158,7 @@ accept these parameters:
 | `prefer_collab` | `bool` | Use Yjs/CRDT transport if available |
 | `collaboration_mode` | `str \| None` | `required`, `preferred`, or `disabled`; overrides `prefer_collab` |
 | `create_if_missing` | `bool` | Create notebook if it doesn't exist |
+| `max_message_bytes` | `int` | Maximum collaboration WebSocket message size, 72 MiB by default |
 | `local_autosave_delay` | `float` | Debounce delay for local writes (seconds) |
 
 ## Logging
@@ -180,8 +195,8 @@ Key logger names:
 
 ### Path allowlisting
 
-The local file transport validates all paths against `JAT_NOTEBOOK_ALLOWLIST`.
-This prevents agents from reading/writing arbitrary files:
+Set `JAT_NOTEBOOK_ALLOWLIST` to confine notebook file operations to the listed
+paths. A running kernel still has its own filesystem permissions.
 
 ```python
 from agent_jupyter_toolkit.notebook.utils import ensure_allowed
@@ -195,10 +210,11 @@ path = ensure_allowed(Path("/etc/passwd"))
 
 ### Variable injection prevention
 
-`VariableManager.set()` serializes values via base64-encoded JSON to prevent
-code injection through crafted variable names or values. Variable names are
-validated as legal Python identifiers. Non-JSON values, non-finite numbers, and
-kernel-side assignment errors are rejected instead of falling back to `repr()`.
+`VariableManager.set()` validates identifiers and passes strict JSON through a
+silent, history-free IPython request. Hidden helpers use a separate namespace
+and return JSON in the shell reply, capped at 8 MiB. Values stay out of
+ordinary execution hooks and `execute_input` broadcasts. Anyone who can run
+code in the same kernel can still inspect its state.
 
 ### Pickle warnings
 

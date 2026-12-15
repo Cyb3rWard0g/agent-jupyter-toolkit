@@ -99,6 +99,7 @@ async def execute(
 | `create_subshell()` | `async def create_subshell() -> str` | Create an advertised kernel subshell |
 | `list_subshells()` | `async def list_subshells() -> list[str]` | List active subshell IDs |
 | `delete_subshell(id)` | `async def delete_subshell(subshell_id: str) -> None` | Delete a subshell |
+| `debug_events()` | `async def debug_events() -> dict` | Subscribe and consume pending DAP events and a dropped count |
 | `debug(request)` | `async def debug(request: dict) -> dict` | Send a DAP control request to an advertised debugger |
 
 Optional workflows raise `UnsupportedKernelCapabilityError` unless the kernel
@@ -131,6 +132,7 @@ class SessionConfig:
     transport_encryption: str = "disabled"
     manager_factory: Callable[..., Any] | None = None
     server: ServerConfig | None = None
+    allow_attached_interrupt: bool = False
 ```
 
 ### `ServerConfig`
@@ -147,6 +149,7 @@ class ServerConfig:
     startup_timeout: float = 60.0
     max_output_bytes: int | None = 50 * 1024 * 1024
     output_callback_timeout: float | None = 30.0
+    max_message_bytes: int = 72 * 1024 * 1024
 ```
 
 ### `SessionInfo`
@@ -265,11 +268,15 @@ class KernelInfoResult:
 `execute_notebook_batch(notebook, *, kernel_name="python3", timeout=120,
 allow_errors=False, cwd=None)` executes a validated copy with a dedicated
 nbclient-owned kernel and requires the `batch` extra. Its per-cell timeout is an
-integer number of seconds, or `None` for no timeout.
+integer number of seconds, or `None` for no timeout. Pass `kernel_name=None`
+only for trusted notebooks to let nbclient use the embedded kernelspec.
+The default selects `python3` even if notebook metadata names another kernel.
 
 `inspect_notebook_trust(notebook, *, notary)` returns signature and cell-trust
 status against the caller-supplied `NotebookNotary`. It does not sign or mutate
-the notebook.
+the notebook. Trust checks depend on that store and do not authorize code
+execution. Notebook 7 links can include `?kernel=none` to open without launching
+a kernel. This controls opening behavior only.
 
 ### `OutputCallback`
 
@@ -330,6 +337,7 @@ class VariableManager:
     def __init__(self, session: Session, language: str = "python"): ...
     async def set(self, name: str, value: Any, mimetype: str | None = None) -> None: ...
     async def get(self, name: str) -> Any: ...
+    async def lookup(self, name: str) -> tuple[bool, Any]: ...
     async def list(self, *, detailed: bool = False) -> list[str] | list[VariableDescription]: ...
 ```
 
@@ -404,6 +412,8 @@ Runtime-checkable protocol for notebook document operations.
 | `insert_markdown_cell(index, source, ...)` | `async def ... -> None` | Insert markdown cell |
 | `update_cell_outputs(index, outputs, count)` | `async def ... -> None` | Replace cell outputs |
 | `set_cell_source(index, source)` | `async def ... -> None` | Replace cell source |
+| `delete_cell_by_id(cell_id)` | `async def ... -> int` | Delete and return the resolved index |
+| `move_cell_by_id(cell_id, to_index=None, *, before_cell_id=None, after_cell_id=None)` | `async def ... -> tuple[int, int]` | Resolve one destination or anchor together with the source |
 | `set_cell_source_by_id(cell_id, source, expected_source=None)` | `async def ... -> int` | Resolve, verify, and replace source in one mutation |
 | `get_cell(index)` | `async def ... -> dict` | Read a single cell |
 | `cell_count()` | `async def ... -> int` | Count cells |
@@ -455,6 +465,12 @@ close managed sessions.
 launches. Server mode requires a Jupyter `base_url` when opening, listing files,
 or deleting files. These settings describe the Jupyter backend, independently
 of any MCP transport.
+
+Set `notebook_cwd=True` to launch local kernels beside their notebook. By
+default they inherit the host working directory. Newly created notebooks
+receive the running kernel's language and kernelspec metadata. Existing files
+retain their metadata. The `max_message_bytes` setting applies to both the
+kernel and collaboration WebSockets and defaults to 72 MiB.
 
 | Operation | Behavior |
 |---|---|
@@ -544,15 +560,16 @@ In-memory `MutableSequence` wrapper over a transport.
 def make_document_transport(
     mode: str,
     *,
-    local_path: str | None,
-    remote_base: str | None,
-    remote_path: str | None,
-    token: str | None,
-    headers_json: str | None,
+    local_path: str | None = None,
+    remote_base: str | None = None,
+    remote_path: str | None = None,
+    token: str | None = None,
+    headers_json: str | None = None,
     prefer_collab: bool = False,
     collaboration_mode: str | None = None,
     create_if_missing: bool = False,
     local_autosave_delay: float | None = None,
+    max_message_bytes: int = 72 * 1024 * 1024,
 ) -> NotebookDocumentTransport
 ```
 

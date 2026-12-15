@@ -167,3 +167,64 @@ async def test_buffer_commit_uses_revision_from_its_loaded_snapshot():
 
     with pytest.raises(RuntimeError, match="modified externally"):
         await buffer.commit()
+
+
+async def test_mutations_resolve_ids_on_one_snapshot():
+    doc = FakeContentsTransport()
+    await doc.start()
+    ids = [(await doc.append_code_cell_with_id(s))[1] for s in "abcd"]
+    a, b, c, d = ids
+    assert await doc.move_cell_by_id(a, before_cell_id=d) == (0, 2)
+    assert await doc.move_cell_by_id(d, after_cell_id=b) == (3, 1)
+    assert await doc.move_cell_by_id(c, before_cell_id=c) == (2, 2)
+    assert await doc.delete_cell_by_id(c) == 2
+    assert await doc.set_cell_source_by_id(a, "updated") == 2
+    assert [c["source"] for c in (await doc.fetch())["cells"]] == ["b", "d", "updated"]
+    with pytest.raises(ValueError, match="one move destination"):
+        await doc.move_cell_by_id(a, 0, before_cell_id=b)
+
+
+async def test_snapshot_never_recreates_a_renamed_notebook():
+    doc = FakeContentsTransport()
+    await doc.start()
+    buf = NotebookBuffer(doc)
+    await buf.load()
+    buf.append_code_cell("staged")
+    doc._exists = False
+    with pytest.raises(RuntimeError, match="deleted or renamed"):
+        await buf.commit()
+    assert buf.dirty and not doc._exists
+
+
+async def test_contents_migrates_older_minor_once_and_joins_rich_text():
+    doc = FakeContentsTransport(
+        cells=[
+            {
+                "cell_type": "code",
+                "metadata": {"trusted": True},
+                "source": ["one\n", "two"],
+                "execution_count": 1,
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {"text/plain": ["a\n", "b"], "application/json": ["a", "b"]},
+                    }
+                ],
+            }
+        ]
+    )
+    doc._content["nbformat_minor"] = 4
+    await doc.start()
+    buf = NotebookBuffer(doc)
+    await buf.load()
+    assert buf[0]["metadata"]["trusted"]
+    assert buf[0]["outputs"][0]["data"] == {"text/plain": "a\nb", "application/json": ["a", "b"]}
+    buf.append_code_cell("three")
+    await buf.commit()
+    ids = [cell["id"] for cell in buf]
+    assert [cell["id"] for cell in doc._content["cells"]] == ids
+    buf.metadata["title"] = "revised"
+    await buf.commit()
+    assert [cell["id"] for cell in doc._content["cells"]] == ids
+    await doc.stop()

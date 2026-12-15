@@ -22,7 +22,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from agent_jupyter_toolkit.kernel.types import validate_transport_encryption
+from agent_jupyter_toolkit.kernel.types import (
+    DEFAULT_MAX_MESSAGE_BYTES,
+    validate_transport_encryption,
+)
 from mcp_jupyter_notebook._mcp import FastMCP, run_http_server
 from mcp_jupyter_notebook.context import AppContext, SessionManager
 from mcp_jupyter_notebook.tools import register_notebook_tools
@@ -120,6 +123,22 @@ def process_config(args: Any) -> dict[str, Any]:
         encryption = os.getenv("MCP_JUPYTER_TRANSPORT_ENCRYPTION", "disabled").strip().lower()
     validate_transport_encryption(encryption, local=cfg["mode"] == "local")
     cfg["transport_encryption"] = encryption
+
+    notebook_cwd = getattr(args, "notebook_cwd", None)
+    if notebook_cwd is None:
+        raw = os.getenv("MCP_JUPYTER_NOTEBOOK_CWD", "false").strip().lower()
+        if raw not in ("1", "true", "yes", "0", "false", "no"):
+            raise ValueError("MCP_JUPYTER_NOTEBOOK_CWD must be a boolean")
+        notebook_cwd = raw in ("1", "true", "yes")
+    if notebook_cwd and cfg["mode"] != "local":
+        raise ValueError("notebook_cwd requires local mode")
+    cfg["notebook_cwd"] = notebook_cwd
+    limit = getattr(args, "max_message_bytes", None)
+    if limit is None:
+        limit = int(os.getenv("MCP_JUPYTER_MAX_MESSAGE_BYTES", str(DEFAULT_MAX_MESSAGE_BYTES)))
+    if limit <= 0:
+        raise ValueError("max_message_bytes must be positive")
+    cfg["max_message_bytes"] = limit
 
     # Notebook path
     cfg["notebook_path"] = (
@@ -222,11 +241,8 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         yield AppContext(manager=manager)
     finally:
         log.info("Shutting down SessionManager (%d sessions)…", len(manager))
-        try:
-            await manager.close_all()
-            log.info("All sessions stopped.")
-        except Exception as e:
-            log.warning("Error during shutdown: %s", e)
+        await manager.close_all()
+        log.info("All sessions stopped.")
 
 
 def create_server() -> FastMCP:

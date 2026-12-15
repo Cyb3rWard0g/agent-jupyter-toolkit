@@ -18,6 +18,7 @@ Note: This transport requires a Jupyter server with collaboration features enabl
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -28,13 +29,16 @@ import aiohttp
 import pycrdt
 from jupyter_ydoc import YNotebook
 
+from ....kernel.types import DEFAULT_MAX_MESSAGE_BYTES
+from ...cells import CellMove, cell_index
 from ...transport import NotebookDocumentTransport
 from ...types import CellDeletedError, CellSourceChangedError
-from ...utils import create_notebook_via_contents_api
+from ...utils import create_notebook_via_contents_api, validate_notebook
 from .protocol import hex_preview, looks_like_yws, safe_handle_sync_message
 from .yutils import (
     make_code_cell_dict,
     make_md_cell_dict,
+    replace_outputs,
     validate_tags,
     ytext_to_str,
 )
@@ -73,7 +77,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
     Server endpoints:
         - PUT /api/collaboration/session/<path> → { sessionId, fileId, type, format }
-        - WS  /api/collaboration/room/<format:type:fileId>?sessionId=... [&token=...]
+        - WS  /api/collaboration/room/<format:type:fileId>?sessionId=...
 
     Local YDoc schema (stored under map "notebook"):
         notebook: YMap
@@ -126,11 +130,16 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         headers: dict[str, str] | None = None,
         username: str = "agent",
         heartbeat: int = 30,
+        max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
         create_if_missing: bool = False,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._path = path
-        self._token = token
+        if max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
+        self._max_message_bytes = max_message_bytes
+        self._message_error: str | None = None
+        self.last_modified: str | None = None
         self._headers = headers or {}
         self._http_headers: dict[str, str] = {
             "Accept": "application/json",
@@ -141,6 +150,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
         self._username = username
         self._heartbeat = int(heartbeat)
+        self.created = False
         self._create_if_missing = create_if_missing
 
         # HTTP/WS resources
@@ -224,6 +234,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                     check_exists=True,
                     timeout=5.0,
                 )
+                self.created = created
                 if created:
                     wslog.info("Notebook created successfully via Contents API: %s", self._path)
             except Exception as e:
@@ -264,10 +275,11 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         # Join WS and start pump
         ws_base = self._base.replace("https://", "wss://").replace("http://", "ws://")
         qs = f"sessionId={self._session_id}"
-        if self._token:
-            qs += f"&token={self._token}"
+        self._message_error = None
         ws_url = f"{ws_base}/api/collaboration/room/{self._room_id}?{qs}"
-        self._ws = await self._http.ws_connect(ws_url, heartbeat=self._heartbeat)
+        self._ws = await self._http.ws_connect(
+            ws_url, heartbeat=self._heartbeat, max_msg_size=self._max_message_bytes
+        )
         # Start WebSocket pump
         self._pump = asyncio.create_task(self._pump_ws(), name="jat-yjs-pump")
         wslog.info("Joined collaboration room %s", self._room_id)
@@ -301,6 +313,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                 self._initial_sync_timeout,
             )
 
+        if self._message_error:
+            raise RuntimeError(self._message_error)
         self._log_cells_snapshot("post-barrier (before _ensure_root)")
 
         # Capture the synchronized state before local schema initialization.
@@ -472,11 +486,53 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         assert self._ynb is not None, "YNotebook should always be initialized"
 
         with doc.transaction():
-            # exact nbformat-like dict from jupyter_ydoc
-            source = self._ynb.source
-            metadata = source.get("metadata") or {}
-            source["metadata"] = self._overlay_metadata_maps(metadata)
-            return source
+            snapshot = self._snapshot()
+            self.last_modified = self._revision(snapshot)
+            return snapshot
+
+    def _snapshot(self) -> dict[str, Any]:
+        assert self._ynb is not None
+        source = self._ynb.get(deduplicate=False)
+        source["metadata"] = self._overlay_metadata_maps(source.get("metadata") or {})
+        return source
+
+    @staticmethod
+    def _revision(snapshot: dict[str, Any]) -> str:
+        # A Yjs state vector alone can miss deletions.
+        return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+    async def save(self, content: dict[str, Any]) -> None:
+        raise NotImplementedError("Use NotebookBuffer or save_snapshot with a loaded revision")
+
+    async def save_snapshot(self, content: dict[str, Any], expected_revision: str | None) -> None:
+        """Apply a staged edit to the loaded revision using YNotebook's ID-aware diff."""
+        candidate = json.loads(json.dumps(content, allow_nan=False))
+        validate_notebook(candidate)
+        await self._ensure_root()
+        async with self._op_lock:
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
+                current = self._snapshot()
+                if not expected_revision or (
+                    current != candidate and self._revision(current) != expected_revision
+                ):
+                    raise RuntimeError(
+                        "Collaborative notebook changed since load. Reload before saving."
+                    )
+                if current != candidate:
+                    for key in current["metadata"]:
+                        if self._metadata_map_root_name(key) in self._doc.keys() and current[
+                            "metadata"
+                        ][key] != candidate["metadata"].get(key):
+                            raise ValueError(f"Use update_metadata_map for shared metadata {key!r}")
+                    self._ynb.set(candidate)
+                    if not candidate["cells"]:
+                        # YNotebook supplies a placeholder when loading an empty file.
+                        self._ynb.ycells.clear()
+                revision = self._revision(self._snapshot())
+            await self._broadcast_update()
+            self.last_modified = revision
+        self._notify({"op": "save"})
 
     async def get_metadata(self) -> dict[str, Any]:
         """Return an isolated copy of the shared notebook metadata."""
@@ -844,27 +900,22 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         self._notify({"op": "cells-mutated", "kind": "insert_markdown", "index": index})
 
     async def delete_cell(self, index: int) -> None:
-        """Delete cell at index."""
+        await self._delete_cell(index)
+
+    async def delete_cell_by_id(self, cell_id: str) -> int:
+        return await self._delete_cell(cell_id)
+
+    async def _delete_cell(self, target: int | str) -> int:
         await self._ensure_root()
         async with self._op_lock:
-            doc = self._doc
-            assert doc is not None
-            assert self._ynb is not None, "YNotebook should always be initialized"
-            for _ in range(3):
-                with doc.transaction():
-                    cells = self._ynb.ycells
-                    if isinstance(cells, pycrdt.Array) and 0 <= index < len(cells):
-                        del cells[index]
-                        break
-                await asyncio.sleep(0.05)
-            else:
-                with doc.transaction():
-                    current_len = self._ynb.cell_number
-                raise IndexError(f"delete_cell: index {index} out of range 0..{current_len - 1}")
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
+                cells = self._ynb.ycells
+                index = cell_index(cells, target)
+                del cells[index]
             await self._broadcast_update()
         self._notify({"op": "cells-mutated", "kind": "delete", "index": index})
-
-    # ---------- cell addressing by ID ----------
+        return index
 
     async def resolve_cell_index(self, cell_id: str) -> int:
         """Return the zero-based index of the cell matching *cell_id*.
@@ -906,44 +957,44 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
     # ---------- cell reordering ----------
 
     async def move_cell(self, from_index: int, to_index: int) -> None:
-        """Move the cell at *from_index* to *to_index* inside the CRDT.
+        await self._move_cell(CellMove(from_index, to_index))
 
-        The move is performed within a single Yjs transaction so
-        collaborators see an atomic reorder rather than a delete + insert.
+    async def move_cell_by_id(
+        self,
+        cell_id: str,
+        to_index: int | None = None,
+        *,
+        before_cell_id: str | None = None,
+        after_cell_id: str | None = None,
+    ) -> tuple[int, int]:
+        return await self._move_cell(CellMove(cell_id, to_index, before_cell_id, after_cell_id))
 
-        Raises:
-            IndexError: if either index is out of range ``[0..len-1]``.
-        """
+    async def _move_cell(self, operation: CellMove) -> tuple[int, int]:
         await self._ensure_root()
         async with self._op_lock:
-            doc = self._doc
-            assert doc is not None
-            assert self._ynb is not None, "YNotebook should always be initialized"
-            with doc.transaction():
+            assert self._doc is not None and self._ynb is not None
+            with self._doc.transaction():
                 cells = self._ynb.ycells
-                n = len(cells) if isinstance(cells, pycrdt.Array) else 0
-                if from_index < 0 or from_index >= n:
-                    raise IndexError(f"move_cell: from_index {from_index} out of range 0..{n - 1}")
-                if to_index < 0 or to_index >= n:
-                    raise IndexError(f"move_cell: to_index {to_index} out of range 0..{n - 1}")
-                if from_index != to_index:
-                    move = getattr(cells, "move", None)
-                    if callable(move) and from_index > to_index:
-                        move(from_index, to_index)
-                    elif callable(move):
-                        current = from_index
-                        while current < to_index:
-                            move(current + 1, current)
-                            current += 1
-                    else:
-                        current_cell = cells[from_index]
-                        plain_cell = (
-                            current_cell.to_py()
-                            if hasattr(current_cell, "to_py")
-                            else dict(current_cell)
-                        )
-                        del cells[from_index]
-                        cells.insert(to_index, self._ynb.create_ycell(plain_cell))
+                from_index, to_index = operation.indices(cells)
+                if from_index == to_index:
+                    return from_index, to_index
+                move = getattr(cells, "move", None)
+                if callable(move) and from_index > to_index:
+                    move(from_index, to_index)
+                elif callable(move):
+                    current = from_index
+                    while current < to_index:
+                        move(current + 1, current)
+                        current += 1
+                else:
+                    current_cell = cells[from_index]
+                    plain_cell = (
+                        current_cell.to_py()
+                        if hasattr(current_cell, "to_py")
+                        else dict(current_cell)
+                    )
+                    del cells[from_index]
+                    cells.insert(to_index, self._ynb.create_ycell(plain_cell))
             await self._broadcast_update()
         self._notify(
             {
@@ -954,6 +1005,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                 "to": to_index,
             }
         )
+
+        return from_index, to_index
 
     async def update_cell_outputs_by_id(
         self,
@@ -987,7 +1040,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                         raise CellSourceChangedError(
                             f"Cell {cell_id!r} source changed during execution"
                         )
-                    self._ynb._set_ycell_outputs(ycell, sanitized)
+                    replace_outputs(ycell, sanitized)
                     ycell["execution_count"] = execution_count
                     break
                 else:
@@ -1061,7 +1114,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                         sanitized = [dict(o) for o in (outputs or [])]
                     # Mutate only execution fields. Replacing the YMap would
                     # discard concurrent source or metadata edits.
-                    self._ynb._set_ycell_outputs(ycell, sanitized)
+                    replace_outputs(ycell, sanitized)
                     ycell["execution_count"] = execution_count
 
                 await self._broadcast_update()
@@ -1276,6 +1329,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         Ensure the top-level 'cells' YArray and notebook-shape fields exist.
         Safe to call repeatedly. Logs the state of the cells array after initialization.
         """
+        if self._message_error:
+            raise RuntimeError(self._message_error)
         # Best-effort mini wait to avoid racing when callers hit us immediately after start()
         if not self._initial_sync_done.is_set():
             try:
@@ -1288,72 +1343,10 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
         doc = self._doc
         assert doc is not None
-        if self._cells is not None:
-            wslog.debug(
-                "_ensure_root: _cells already initialized, len=%d",
-                len(self._cells) if isinstance(self._cells, pycrdt.Array) else -1,
-            )
-            try:
-                cell_count = len(self._cells) if isinstance(self._cells, pycrdt.Array) else -1
-                for i in range(cell_count):
-                    cell = self._cells[i]
-                    get = (
-                        cell.get
-                        if hasattr(cell, "get")
-                        else (lambda k, cell=cell: cell.get(k) if isinstance(cell, dict) else None)
-                    )
-                    cell_type = get("cell_type")
-                    cell_id = get("id")
-                    cell_source = get("source")
-                    src_str = ytext_to_str(cell_source)
-                    src_preview = src_str.splitlines()[0] if src_str else ""
-                    wslog.debug(
-                        "_ensure_root: cell[%d] type=%s id=%s src=%.60s",
-                        i,
-                        cell_type,
-                        cell_id,
-                        src_preview,
-                    )
-            except Exception as e:
-                wslog.warning(
-                    "_ensure_root: error logging cells array (already initialized): %s",
-                    e,
-                )
-            return
-
-        with doc.transaction():
-            cells = self._resolve_cells_top()
-            self._root = None
-            self._cells = cells  # type: ignore[assignment]
-            try:
-                cell_count = len(cells) if isinstance(cells, pycrdt.Array) else -1
-                wslog.debug("_ensure_root: initialized cells array, len=%d", cell_count)
-                if cell_count > 0:
-                    for i in range(cell_count):
-                        cell = cells[i]
-                        get = (
-                            cell.get
-                            if hasattr(cell, "get")
-                            else (
-                                lambda k, cell=cell: cell.get(k) if isinstance(cell, dict) else None
-                            )
-                        )
-                        cell_type = get("cell_type")
-                        cell_id = get("id")
-                        cell_source = get("source")
-                        src_str = ytext_to_str(cell_source)
-                        src_preview = src_str.splitlines()[0] if src_str else ""
-                        wslog.debug(
-                            "_ensure_root: cell[%d] type=%s id=%s src=%.60s",
-                            i,
-                            cell_type,
-                            cell_id,
-                            src_preview,
-                        )
-                else:
-                    wslog.debug("_ensure_root: cells array is empty after initialization")
-            except Exception as e:
-                wslog.warning("_ensure_root: error logging cells array: %s", e)
+        if self._cells is None:
+            with doc.transaction():
+                self._cells = self._resolve_cells_top()
+                self._root = None
 
     async def _broadcast_update(self) -> None:
         """
@@ -1544,6 +1537,12 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.ERROR,
                 ):
+                    if getattr(msg.data, "code", msg.data) == aiohttp.WSCloseCode.MESSAGE_TOO_BIG:
+                        self._message_error = (
+                            "Collaboration WebSocket message exceeds "
+                            f"{self._max_message_bytes} bytes"
+                        )
+                        wslog.warning(self._message_error)
                     wslog.debug("Collab WS pump terminating: %s", msg.type)
                     break
 
@@ -1690,40 +1689,5 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         return ynb.ycells
 
     def _log_cells_snapshot(self, where: str) -> None:
-        """Debug helper: log first few cells."""
-        try:
-            if self._cells is None or not isinstance(self._cells, pycrdt.Array):
-                wslog.debug("%s: cells snapshot: <not ready>", where)
-                return
-            doc = self._doc
-            if not doc:
-                wslog.debug("%s: cells snapshot: <no doc>", where)
-                return
-            with doc.transaction():
-                n = len(self._cells)
-                wslog.debug("%s: cells snapshot len=%d", where, n)
-                for i in range(min(n, 4)):
-                    try:
-                        c = self._cells[i]
-                    except Exception:
-                        wslog.debug("%s: snapshot aborted (array changed at i=%d)", where, i)
-                        break
-                    get = (
-                        c.get
-                        if hasattr(c, "get")
-                        else (lambda k, c=c: c.get(k) if isinstance(c, dict) else None)
-                    )
-                    ct = get("cell_type")
-                    cid = get("id")
-                    src = get("source")
-                    s = ytext_to_str(src)
-                    wslog.debug(
-                        "%s: cell[%d] type=%s id=%s src=%.60s",
-                        where,
-                        i,
-                        ct,
-                        cid,
-                        (s or "").splitlines()[0] if s else "",
-                    )
-        except Exception as e:
-            wslog.debug("%s: snapshot logging failed: %s", where, e)
+        if wslog.isEnabledFor(logging.DEBUG) and self._cells is not None:
+            wslog.debug("%s: cells snapshot len=%d", where, len(self._cells))
