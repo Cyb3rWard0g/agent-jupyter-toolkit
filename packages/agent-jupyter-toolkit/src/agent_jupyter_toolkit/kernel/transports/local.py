@@ -25,6 +25,7 @@ from typing import Any
 from jupyter_core.paths import jupyter_runtime_dir
 
 from ..callbacks import OutputCallbackDispatcher
+from ..debug_events import DebugEvents
 from ..execution_state import ExecutionState
 from ..history import decode_history_entries
 from ..hooks import kernel_hooks
@@ -117,6 +118,8 @@ class LocalTransport(KernelTransport):
         self._max_output_bytes = max_output_bytes
         self._output_callback_timeout = output_callback_timeout
         self._supported_features: set[str] | None = None
+        self._debug_events: DebugEvents | None = None
+        self._debug_reader: asyncio.Task | None = None
 
     @property
     def kernel_manager(self) -> KernelManager:
@@ -186,10 +189,12 @@ class LocalTransport(KernelTransport):
 
     async def shutdown(self) -> None:
         """Close channels and terminate only a kernel created by this client."""
+        await self._stop_debug_reader()
         await self._km.shutdown()
 
     async def shutdown_kernel(self) -> None:
         """Explicitly terminate the kernel, including an attached kernel."""
+        await self._stop_debug_reader()
         await self._km.shutdown(force_kernel=True)
 
     async def is_alive(self) -> bool:
@@ -386,6 +391,7 @@ class LocalTransport(KernelTransport):
             RuntimeError: If no kernel is currently managed.
         """
         async with self._request_lock:
+            await self._stop_debug_reader()
             await self._km.restart()
             self._supported_features = None
 
@@ -488,8 +494,46 @@ class LocalTransport(KernelTransport):
         if not isinstance(request, dict):
             raise TypeError("debug request must be a dictionary")
         await self._require_feature("debugger")
+        if request.get("command") == "initialize":
+            self._listen_for_debug_events()
         reply = await self._control_reply("debug_request", request)
         return dict(reply.get("content") or {})
+
+    async def debug_events(self) -> dict:
+        """Subscribe once, then drain events independently of the shell channel."""
+        await self._require_feature("debugger")
+        return self._listen_for_debug_events().drain()
+
+    def _listen_for_debug_events(self) -> DebugEvents:
+        if self._debug_reader and self._debug_reader.done():
+            self._debug_reader.result()
+        if self._debug_events is None:
+            client = self._km.client
+            if client is None:
+                raise RuntimeError("Start the kernel before subscribing to debug events")
+            # A second SUB socket avoids stealing execute_interactive frames.
+            # Clone the signing session to keep its duplicate-digest cache independent.
+            signing = client.session.clone()
+            channel = client.iopub_channel_class(client.connect_iopub(), signing, client.ioloop)
+            events = DebugEvents()
+            self._debug_events = events
+            self._debug_reader = asyncio.create_task(self._read_debug_events(channel, events))
+            self._debug_reader.add_done_callback(lambda _: channel.close())
+        return self._debug_events
+
+    @staticmethod
+    async def _read_debug_events(channel, events: DebugEvents) -> None:
+        while True:
+            msg = await channel.get_msg()
+            if msg.get("msg_type") == "debug_event":
+                events.record(msg["content"])
+
+    async def _stop_debug_reader(self) -> None:
+        task, self._debug_reader = self._debug_reader, None
+        self._debug_events = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def create_subshell(self) -> str:
         """Create an advertised kernel subshell."""

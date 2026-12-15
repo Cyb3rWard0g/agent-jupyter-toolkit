@@ -30,6 +30,7 @@ from posixpath import basename, dirname
 import aiohttp
 
 from ..callbacks import OutputCallbackDispatcher
+from ..debug_events import DebugEvents
 from ..execution_state import ExecutionState
 from ..history import decode_history_entries
 from ..hooks import kernel_hooks
@@ -120,6 +121,7 @@ class ServerTransport(KernelTransport):
         self._exec_lock: asyncio.Lock = asyncio.Lock()
         self._control_lock: asyncio.Lock = asyncio.Lock()
         self._supported_features: set[str] | None = None
+        self._debug_events: DebugEvents | None = None
 
     @property
     def kernel_id(self) -> str | None:
@@ -287,6 +289,7 @@ class ServerTransport(KernelTransport):
         self._owns_kernel = False
         self._owns_session = False
         self._supported_features = None
+        self._debug_events = None
         self._request_queues.clear()
 
     @property
@@ -541,6 +544,7 @@ class ServerTransport(KernelTransport):
                 build_kernel_info_request(), timeout=self.cfg.startup_timeout
             )
             self._supported_features = None
+            self._debug_events = None
             logger.info("Kernel restarted and ready (kernel_id=%s)", self._kernel_id)
 
     async def interrupt(self) -> None:
@@ -643,8 +647,17 @@ class ServerTransport(KernelTransport):
         if not isinstance(request, dict):
             raise TypeError("debug request must be a dictionary")
         await self._require_feature("debugger")
+        if request.get("command") == "initialize" and self._debug_events is None:
+            self._debug_events = DebugEvents()
         reply = await self._control_request(build_control_request("debug_request", request))
         return dict(reply.get("content") or {})
+
+    async def debug_events(self) -> dict:
+        """Subscribe once, then drain events independently of the request queues."""
+        await self._require_feature("debugger")
+        if self._debug_events is None:
+            self._debug_events = DebugEvents()
+        return self._debug_events.drain()
 
     async def create_subshell(self) -> str:
         """Create an advertised kernel subshell."""
@@ -1016,6 +1029,11 @@ class ServerTransport(KernelTransport):
     async def _dispatch_frame(self, frame: dict) -> None:
         """Route one kernel frame to its request without competing consumers."""
         inner = frame.get("msg") or frame
+        if (inner.get("msg_type") or (inner.get("header") or {}).get("msg_type")) == "debug_event":
+            content = inner.get("content")
+            if self._debug_events is not None and isinstance(content, dict):
+                self._debug_events.record(content)
+            return
         parent = inner.get("parent_header") or frame.get("parent_header") or {}
         queue = self._request_queues.get(parent.get("msg_id"))
         if queue is None:

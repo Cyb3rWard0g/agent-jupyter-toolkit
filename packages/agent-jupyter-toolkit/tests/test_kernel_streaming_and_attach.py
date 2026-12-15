@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -625,3 +626,68 @@ async def test_rebound_server_session_is_never_deleted():
     transport._delete_resource = AsyncMock()
     await transport.shutdown()
     transport._delete_resource.assert_not_called()
+
+
+async def test_server_debug_events_bounded_and_separate_from_parent_replies():
+    transport = ServerTransport(ServerConfig(base_url="http://unused"))
+    transport._supported_features = {"debugger"}
+    assert (await transport.debug_events())["events"] == []
+    queue = transport._register_request("executing")
+    for i in range(67):
+        await transport._dispatch_frame(
+            {
+                "msg": {
+                    "header": {"msg_type": "debug_event"},
+                    "parent_header": {"msg_id": "executing"},
+                    "content": {"event": "stopped", "seq": i},
+                }
+            }
+        )
+    await transport._dispatch_frame(
+        {"msg_type": "debug_event", "content": {"body": "x" * 1024 * 1024}}
+    )
+    assert queue.empty()
+    batch = await transport.debug_events()
+    assert batch["dropped"] == 4
+    assert [e["seq"] for e in batch["events"]] == list(range(3, 67))
+    assert await transport.debug_events() == {"dropped": 0, "events": []}
+    await transport.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["local", "server"])
+async def test_debug_events_arrive_while_execute_is_still_running(mode):
+    if mode == "server" and "JAT_SERVER_URL" not in os.environ:
+        pytest.skip("Set JAT_SERVER_URL to test WebSocket debugger events")
+    server = (
+        ServerConfig(base_url=os.environ["JAT_SERVER_URL"], token=os.getenv("JAT_SERVER_TOKEN"))
+        if mode == "server"
+        else None
+    )
+    async with create_session(SessionConfig(mode=mode, server=server)) as session:
+        if "debugger" not in (await session.kernel_info()).supported_features:
+            pytest.skip("Kernel lacks debugger support")
+        assert await session.debug_events() == {"events": [], "dropped": 0}
+        # Publish a synthetic DAP event over the real signed IOPub channel.
+        task = asyncio.create_task(
+            session.execute(
+                """
+import time
+k=get_ipython().kernel
+time.sleep(0.2)
+k.session.send(k.iopub_socket, 'debug_event', {'type':'event','event':'stopped'},
+               parent=k.get_parent(), ident=b'debug_event')
+time.sleep(0.9)
+print("finished")
+""",
+                timeout=8,
+            )
+        )
+        try:
+            async with asyncio.timeout(4):
+                while not (batch := await session.debug_events())["events"]:
+                    await asyncio.sleep(0.02)
+            assert batch["events"][0]["event"] == "stopped"
+            assert not task.done()
+        finally:
+            result = await task
+        assert result.stdout.strip() == "finished"

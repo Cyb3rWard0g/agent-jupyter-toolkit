@@ -383,3 +383,24 @@ def register_kernel_tools(
             return {"ok": response.get("success", True), "response": response}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    @mcp.tool(
+        title="Kernel Debug Events",
+        annotations=ToolAnnotations(
+            title="Kernel Debug Events",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def notebook_debug_events(
+        ctx: Context,
+        notebook_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Subscribe and consume pending DAP events. Poll before execution or initialize first."""
+        session = get_session(ctx, notebook_path)
+        try:
+            return {"ok": True, **await session.kernel.debug_events()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

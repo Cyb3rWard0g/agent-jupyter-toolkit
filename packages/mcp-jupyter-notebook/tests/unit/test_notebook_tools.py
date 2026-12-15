@@ -74,6 +74,7 @@ def test_register_notebook_tools_registers_expected_tools(mcp_server):
         "notebook_subshell_list",
         "notebook_subshell_delete",
         "notebook_debug_request",
+        "notebook_debug_events",
         "notebook_variables_list",
         "notebook_variable_get",
         "notebook_variable_set",

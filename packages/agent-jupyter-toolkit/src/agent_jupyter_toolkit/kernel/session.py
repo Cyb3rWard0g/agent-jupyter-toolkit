@@ -130,6 +130,14 @@ class Session:
         """Send a Debug Adapter Protocol request when the kernel supports it."""
         return await self._transport.debug(request)
 
+    async def debug_events(self) -> dict:
+        """Subscribe to debugger events and consume the pending batch.
+
+        Start polling before execution or send a DAP initialize request first.
+        A batch contains events and the count dropped since the previous poll.
+        """
+        return await self._transport.debug_events()
+
     async def create_subshell(self) -> str:
         """Create a subshell when advertised by the kernel."""
         return await self._transport.create_subshell()
