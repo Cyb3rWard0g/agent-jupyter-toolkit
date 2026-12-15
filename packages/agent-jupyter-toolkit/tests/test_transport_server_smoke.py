@@ -252,4 +252,9 @@ async def test_new_server_notebook_kernel_metadata(collaboration):
         metadata = await session.doc.get_metadata()
         assert metadata["kernelspec"]["name"] == "python3"
         assert metadata["language_info"]["name"] == "python"
-        await workspace.delete(path)
+        if collaboration == "required":
+            # The server keeps watching the file after the last client leaves.
+            # Check the autosave and let the isolated server root own cleanup.
+            await session.doc.wait_until_persisted(metadata=metadata)
+        else:
+            assert await workspace.delete(path)
