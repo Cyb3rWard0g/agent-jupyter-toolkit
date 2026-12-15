@@ -241,11 +241,8 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         yield AppContext(manager=manager)
     finally:
         log.info("Shutting down SessionManager (%d sessions)…", len(manager))
-        try:
-            await manager.close_all()
-            log.info("All sessions stopped.")
-        except Exception as e:
-            log.warning("Error during shutdown: %s", e)
+        await manager.close_all()
+        log.info("All sessions stopped.")
 
 
 def create_server() -> FastMCP:
