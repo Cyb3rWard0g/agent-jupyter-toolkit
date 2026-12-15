@@ -431,14 +431,14 @@ async def test_new_server_notebook_session_has_a_name_for_jupyterlab():
     post.return_value.__aenter__.return_value = reply
     transport._session = SimpleNamespace(post=post)
 
-    assert await transport._create_session_for_path(model["path"], "python3") == model
+    assert await transport._create_session_for_path(model["path"], "kernel-1") == model
     post.assert_called_once_with(
         "http://unused/api/sessions",
         json={
             "path": "shared/investigation.ipynb",
             "name": "investigation.ipynb",
             "type": "notebook",
-            "kernel": {"name": "python3"},
+            "kernel": {"id": "kernel-1"},
         },
     )
 
@@ -612,3 +612,16 @@ async def test_timeout_preserves_request_identity_and_attached_interrupt():
             assert result.timed_out and result.outcome == "unknown" and result.request_id
             await attached.interrupt()
             assert (await owner.execute("42", timeout=5)).status == "ok"
+
+
+async def test_rebound_server_session_is_never_deleted():
+    transport = ServerTransport(ServerConfig(base_url="http://unused", token="private-token"))
+    transport._session = SimpleNamespace(close=AsyncMock())
+    transport._owns_session = transport._owns_kernel = True
+    transport._kernel_id, transport._server_session_id = "original", "session"
+    assert "private-token" not in transport._build_ws_url()
+    assert "private-token" not in repr(transport.cfg)
+    transport._sessions_for_kernel = AsyncMock(return_value=[])
+    transport._delete_resource = AsyncMock()
+    await transport.shutdown()
+    transport._delete_resource.assert_not_called()

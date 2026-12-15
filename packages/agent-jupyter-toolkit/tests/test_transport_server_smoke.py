@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import uuid
 
 import pytest
 
@@ -175,3 +176,57 @@ async def test_server_disconnect_finishes_unlimited_execution_with_typed_error()
         assert raised.value.partial_result.outcome == "unknown"
     finally:
         await session.shutdown()
+
+
+@skip_server
+async def test_second_opener_preserves_first_kernel(monkeypatch):
+    server = ServerConfig(
+        base_url=os.environ["JAT_SERVER_URL"],
+        token=os.getenv("JAT_SERVER_TOKEN"),
+        notebook_path=f"race-{uuid.uuid4().hex}.ipynb",
+    )
+    first = create_session(SessionConfig(mode="server", server=server))
+    second = create_session(SessionConfig(mode="server", server=server))
+    post = second._transport._create_session_for_path
+
+    async def delayed_post(*args, **kwargs):
+        # The second client's GET found no session. Open the first one before POST.
+        await first.start()
+        assert (await first.execute("shared = 42", timeout=12)).status == "ok"
+        return await post(*args, **kwargs)
+
+    monkeypatch.setattr(second._transport, "_create_session_for_path", delayed_post)
+    try:
+        await second.start()
+        assert first.session_info().kernel_id == second.session_info().kernel_id
+        claimed = second.session_info().owns_session
+        await second.shutdown()
+        alive = await first.is_alive()
+        assert (claimed, alive) == (False, True)
+    finally:
+        await second.shutdown()
+        await first.shutdown()
+
+
+@skip_server
+async def test_server_message_limits_and_stdin():
+    config = ServerConfig(
+        base_url=os.environ["JAT_SERVER_URL"], token=os.getenv("JAT_SERVER_TOKEN")
+    )
+    async with create_session(SessionConfig(mode="server", server=config)) as session:
+        with pytest.raises(ValueError, match="allow_stdin"):
+            await session.execute("input()", allow_stdin=True)
+        result = await session.execute(
+            "from IPython.display import display\n"
+            "display({'text/plain': 'a'*(5*1024*1024)},raw=True)",
+            timeout=15,
+        )
+        assert result.status == "ok"
+        assert len(result.outputs[0]["data"]["text/plain"]) == 5 * 1024 * 1024
+    config.max_message_bytes = 64 * 1024
+    async with create_session(SessionConfig(mode="server", server=config)) as session:
+        with pytest.raises(KernelDisconnectedError, match="exceeds"):
+            await session.execute(
+                "from IPython.display import display\ndisplay({'text/plain':'x'*131072},raw=True)",
+                timeout=10,
+            )

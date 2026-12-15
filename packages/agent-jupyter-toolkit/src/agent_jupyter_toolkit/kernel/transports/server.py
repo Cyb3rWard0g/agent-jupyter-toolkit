@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from posixpath import basename
+from posixpath import basename, dirname
 
 import aiohttp
 
@@ -115,6 +115,7 @@ class ServerTransport(KernelTransport):
         self._request_queues: dict[str, asyncio.Queue] = {}
 
         # Execution lock prevents concurrent request interference
+        self._startup_lock = asyncio.Lock()
         self._exec_lock: asyncio.Lock = asyncio.Lock()
         self._control_lock: asyncio.Lock = asyncio.Lock()
         self._supported_features: set[str] | None = None
@@ -133,9 +134,14 @@ class ServerTransport(KernelTransport):
 
     async def start(self) -> None:
         """Start or reconnect and clean up resources created by a failed start."""
+        async with self._startup_lock:
+            await self._start_or_cleanup()
+
+    async def _start_or_cleanup(self) -> None:
         had_kernel = self._kernel_id is not None
         try:
-            await self._start()
+            async with asyncio.timeout(self.cfg.startup_timeout):
+                await self._start()
         except BaseException:
             if not had_kernel and (self._owns_kernel or self._owns_session):
                 await self._shutdown(force_kernel=False)
@@ -182,7 +188,9 @@ class ServerTransport(KernelTransport):
         if self._kernel_id:
             ws_url = self._build_ws_url()
             logger.debug("Reconnecting WS → %s", self._sanitize(ws_url))
-            self._ws = await self._session.ws_connect(ws_url, heartbeat=30)
+            self._ws = await self._session.ws_connect(
+                ws_url, heartbeat=30, max_msg_size=self.cfg.max_message_bytes
+            )
             # Reset inbox so no stale frames linger across reconnects
             self._inbox = asyncio.Queue(maxsize=32)
             self._start_pump()
@@ -209,11 +217,18 @@ class ServerTransport(KernelTransport):
                     self.cfg.notebook_path,
                     self.cfg.kernel_name,
                 )
-                sess = await self._create_session_for_path(
-                    self.cfg.notebook_path, self.cfg.kernel_name
+                # POST /sessions may return an existing session with status 201.
+                # A server-assigned kernel ID lets us identify the winning creator.
+                reserved = await self._create_kernel(
+                    self.cfg.kernel_name, path=dirname(self.cfg.notebook_path)
                 )
-                self._owns_session = True
-                self._owns_kernel = True
+                try:
+                    sess = await self._create_session_for_path(self.cfg.notebook_path, reserved)
+                    if sess["kernel"]["id"] == reserved and sess.get("id"):
+                        self._owns_session = self._owns_kernel = True
+                finally:
+                    if not self._owns_kernel:
+                        await self._release_unused_kernel(reserved)
             self._server_session_id = sess.get("id")
             self._kernel_id = sess["kernel"]["id"]
         else:
@@ -226,7 +241,9 @@ class ServerTransport(KernelTransport):
         # Connect WS (send heartbeat pings every 30s to avoid idle timeouts)
         ws_url = self._build_ws_url()
         logger.debug("WS connect → %s", self._sanitize(ws_url))
-        self._ws = await self._session.ws_connect(ws_url, heartbeat=30)
+        self._ws = await self._session.ws_connect(
+            ws_url, heartbeat=30, max_msg_size=self.cfg.max_message_bytes
+        )
         # Fresh inbox queue to prevent stale messages
         self._inbox = asyncio.Queue(maxsize=32)
         self._start_pump()
@@ -243,31 +260,19 @@ class ServerTransport(KernelTransport):
     async def _shutdown(self, *, force_kernel: bool) -> None:
         await self._close_websocket()
         try:
-            session_deleted = False
-            if self._session and self._owns_session and self._server_session_id:
-                try:
-                    async with self._session.delete(
-                        f"{self._base}/api/sessions/{self._server_session_id}"
-                    ) as response:
-                        response.raise_for_status()
-                    session_deleted = True
-                    logger.info("Session deleted: %s", self._server_session_id)
-                except Exception as e:
-                    logger.warning("Session delete failed: %s", e)
-            if (
-                self._session
-                and self._kernel_id
-                and (self._owns_kernel or force_kernel)
-                and not session_deleted
-            ):
-                try:
-                    async with self._session.delete(
-                        f"{self._base}/api/kernels/{self._kernel_id}"
-                    ) as response:
-                        response.raise_for_status()
-                    logger.info("Kernel deleted: %s", self._kernel_id)
-                except Exception as e:
-                    logger.warning("Kernel delete failed: %s", e)
+            if self._session and self._kernel_id:
+                if self._owns_session and self._server_session_id:
+                    # A session can be rebound to another kernel while we are connected.
+                    # Never delete the replacement or fall back to deleting on a failed GET.
+                    sessions = await self._sessions_for_kernel(self._kernel_id)
+                    if len(sessions) == 1 and sessions[0]["id"] == self._server_session_id:
+                        await self._delete_resource("sessions", self._server_session_id)
+                    elif force_kernel:
+                        await self._delete_resource("kernels", self._kernel_id)
+                elif self._owns_kernel or force_kernel:
+                    await self._delete_resource("kernels", self._kernel_id)
+        except Exception as exc:
+            logger.warning("Could not confirm or release server resources: %s", exc)
         finally:
             # Always close HTTP session and clear state
             if self._session:
@@ -357,7 +362,7 @@ class ServerTransport(KernelTransport):
             output_callback: Optional async callback for real-time outputs.
                            Signature: callback(outputs: List[Dict], execution_count: Optional[int])
             store_history: If True, code is stored in kernel's input history.
-            allow_stdin: If True, kernel can request user input via stdin.
+            allow_stdin: Must be false. The remote transport is noninteractive.
                         Should be False for headless AI agent usage.
             stop_on_error: If True, kernel stops processing on first error.
 
@@ -377,6 +382,10 @@ class ServerTransport(KernelTransport):
             This method is thread-safe and uses an internal lock to prevent
             concurrent execution requests from interfering with each other.
         """
+        if allow_stdin:
+            raise ValueError(
+                "Server transport cannot answer input requests. Use allow_stdin=False."
+            )
         if subshell_id is not None:
             await self._require_feature("kernel subshells")
         async with self._exec_lock:
@@ -735,7 +744,8 @@ class ServerTransport(KernelTransport):
                     continue
                 if raw.get("msg_type") == "__ws_closed__":
                     raise KernelDisconnectedError(
-                        f"Kernel connection closed while waiting for {req['msg_type']}"
+                        raw.get("reason")
+                        or f"Kernel connection closed while waiting for {req['msg_type']}"
                     )
                 msg = raw.get("msg") or raw
                 header = msg.get("header") or {}
@@ -743,7 +753,10 @@ class ServerTransport(KernelTransport):
                 msg_type = header.get("msg_type", "")
                 parent_id = parent.get("msg_id")
 
-                if parent_id == request_id and msg_type.endswith("_reply"):
+                if (
+                    parent_id == request_id
+                    and msg_type == req["msg_type"].removesuffix("_request") + "_reply"
+                ):
                     return msg
         finally:
             self._unregister_request(request_id)
@@ -780,7 +793,9 @@ class ServerTransport(KernelTransport):
                 continue
 
             if raw.get("msg_type") == "__ws_closed__":
-                raise KernelDisconnectedError("Kernel WebSocket closed before execution completed")
+                raise KernelDisconnectedError(
+                    raw.get("reason") or "Kernel WebSocket closed before execution completed"
+                )
 
             # tolerate {"msg": {...}} envelopes
             msg = raw.get("msg") or raw
@@ -844,7 +859,7 @@ class ServerTransport(KernelTransport):
         """
         Construct WebSocket URL for kernel channels with authentication.
 
-        Converts HTTP(S) base URL to WS(S) and adds session ID and token
+        Converts HTTP(S) base URL to WS(S) and adds the session ID
         parameters for proper routing and authentication.
 
         Returns:
@@ -857,8 +872,6 @@ class ServerTransport(KernelTransport):
         else:
             ws_base = self._base
         qs = f"session_id={self._client_session_id}"
-        if self.cfg.token:
-            qs += f"&token={self.cfg.token}"
         return f"{ws_base}/api/kernels/{self._kernel_id}/channels?{qs}"
 
     def _sanitize(self, url: str) -> str:
@@ -880,8 +893,28 @@ class ServerTransport(KernelTransport):
             raise RuntimeError(f"Multiple active Jupyter sessions match notebook {path!r}: {ids}")
         return matches[0] if matches else None
 
-    async def _create_session_for_path(self, path: str, kernel_name: str) -> dict:
-        """Create new notebook session with specified kernel type."""
+    async def _sessions_for_kernel(self, kernel_id: str) -> list[dict]:
+        assert self._session is not None
+        async with self._session.get(f"{self._base}/api/sessions") as response:
+            response.raise_for_status()
+            models = await response.json()
+        return [model for model in models if (model.get("kernel") or {}).get("id") == kernel_id]
+
+    async def _delete_resource(self, resource: str, resource_id: str) -> None:
+        assert self._session is not None
+        async with self._session.delete(f"{self._base}/api/{resource}/{resource_id}") as response:
+            if response.status != 404:
+                response.raise_for_status()
+
+    async def _release_unused_kernel(self, kernel_id: str) -> None:
+        try:
+            if not await self._sessions_for_kernel(kernel_id):
+                await self._delete_resource("kernels", kernel_id)
+        except Exception as exc:
+            logger.warning("Could not verify or release reserved kernel %s: %s", kernel_id, exc)
+
+    async def _create_session_for_path(self, path: str, kernel_id: str) -> dict:
+        """Request a session bound to the kernel we reserved for this notebook."""
         assert self._session is not None
         async with self._session.post(
             f"{self._base}/api/sessions",
@@ -889,30 +922,24 @@ class ServerTransport(KernelTransport):
                 "path": path,
                 "type": "notebook",
                 "name": basename(path),
-                "kernel": {"name": kernel_name},
+                "kernel": {"id": kernel_id},
             },
-        ) as r:
-            r.raise_for_status()
-            sess = await r.json()
-        logger.info(
-            "Session created for path=%r kernel=%s (kernel_id=%s)",
-            path,
-            kernel_name,
-            sess["kernel"]["id"],
-        )
-        return sess
+        ) as response:
+            response.raise_for_status()
+            return await response.json()
 
-    async def _create_kernel(self, kernel_name: str) -> str:
-        """Create standalone kernel and return its ID."""
+    async def _create_kernel(self, kernel_name: str, *, path: str | None = None) -> str:
         assert self._session is not None
+        model = {"name": kernel_name}
+        if path is not None:
+            model["path"] = path
         async with self._session.post(
             f"{self._base}/api/kernels",
-            json={"name": kernel_name},
-        ) as r:
-            r.raise_for_status()
-            data = await r.json()
-        logger.info("Kernel created: kernel_id=%s (name=%s)", data["id"], kernel_name)
-        return data["id"]
+            json=model,
+            timeout=aiohttp.ClientTimeout(total=self.cfg.startup_timeout),
+        ) as response:
+            response.raise_for_status()
+            return (await response.json())["id"]
 
     async def _send_shell(self, msg: dict) -> None:
         """Send a shell or control message through the kernel WebSocket."""
@@ -944,6 +971,7 @@ class ServerTransport(KernelTransport):
         The pump runs until cancelled or WebSocket closes.
         """
         assert self._ws is not None
+        reason = None
         try:
             while True:
                 msg = await self._ws.receive()
@@ -967,10 +995,14 @@ class ServerTransport(KernelTransport):
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.ERROR,
                 ):
+                    if getattr(msg.data, "code", msg.data) == aiohttp.WSCloseCode.MESSAGE_TOO_BIG:
+                        reason = (
+                            f"Kernel WebSocket message exceeds {self.cfg.max_message_bytes} bytes"
+                        )
                     break
         finally:
             # Notify collectors that WS closed so they can bail quickly
-            closed = {"msg_type": "__ws_closed__", "content": {}}
+            closed = {"msg_type": "__ws_closed__", "content": {}, "reason": reason}
             for queue in [self._inbox, *list(self._request_queues.values())]:
                 try:
                     if queue.full():

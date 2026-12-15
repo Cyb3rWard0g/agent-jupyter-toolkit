@@ -73,7 +73,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
 
     Server endpoints:
         - PUT /api/collaboration/session/<path> → { sessionId, fileId, type, format }
-        - WS  /api/collaboration/room/<format:type:fileId>?sessionId=... [&token=...]
+        - WS  /api/collaboration/room/<format:type:fileId>?sessionId=...
 
     Local YDoc schema (stored under map "notebook"):
         notebook: YMap
@@ -126,11 +126,15 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         headers: dict[str, str] | None = None,
         username: str = "agent",
         heartbeat: int = 30,
+        max_message_bytes: int = 72 * 1024 * 1024,
         create_if_missing: bool = False,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._path = path
-        self._token = token
+        if max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
+        self._max_message_bytes = max_message_bytes
+        self._message_error: str | None = None
         self._headers = headers or {}
         self._http_headers: dict[str, str] = {
             "Accept": "application/json",
@@ -264,10 +268,11 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         # Join WS and start pump
         ws_base = self._base.replace("https://", "wss://").replace("http://", "ws://")
         qs = f"sessionId={self._session_id}"
-        if self._token:
-            qs += f"&token={self._token}"
+        self._message_error = None
         ws_url = f"{ws_base}/api/collaboration/room/{self._room_id}?{qs}"
-        self._ws = await self._http.ws_connect(ws_url, heartbeat=self._heartbeat)
+        self._ws = await self._http.ws_connect(
+            ws_url, heartbeat=self._heartbeat, max_msg_size=self._max_message_bytes
+        )
         # Start WebSocket pump
         self._pump = asyncio.create_task(self._pump_ws(), name="jat-yjs-pump")
         wslog.info("Joined collaboration room %s", self._room_id)
@@ -301,6 +306,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                 self._initial_sync_timeout,
             )
 
+        if self._message_error:
+            raise RuntimeError(self._message_error)
         self._log_cells_snapshot("post-barrier (before _ensure_root)")
 
         # Capture the synchronized state before local schema initialization.
@@ -1276,6 +1283,8 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         Ensure the top-level 'cells' YArray and notebook-shape fields exist.
         Safe to call repeatedly. Logs the state of the cells array after initialization.
         """
+        if self._message_error:
+            raise RuntimeError(self._message_error)
         # Best-effort mini wait to avoid racing when callers hit us immediately after start()
         if not self._initial_sync_done.is_set():
             try:
@@ -1544,6 +1553,12 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.ERROR,
                 ):
+                    if getattr(msg.data, "code", msg.data) == aiohttp.WSCloseCode.MESSAGE_TOO_BIG:
+                        self._message_error = (
+                            "Collaboration WebSocket message exceeds "
+                            f"{self._max_message_bytes} bytes"
+                        )
+                        wslog.warning(self._message_error)
                     wslog.debug("Collab WS pump terminating: %s", msg.type)
                     break
 

@@ -67,14 +67,20 @@ class ServerConfig:
     """
 
     base_url: str
-    token: str | None = None
-    headers: dict[str, str] | None = None
+    token: str | None = field(default=None, repr=False)
+    headers: dict[str, str] | None = field(default=None, repr=False)
     kernel_name: str = "python3"
     notebook_path: str | None = None
     request_timeout: float = 30.0
     startup_timeout: float = 60.0
     max_output_bytes: int | None = 50 * 1024 * 1024
     output_callback_timeout: float | None = 30.0
+
+    max_message_bytes: int = 72 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        if self.max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
 
 
 @dataclass
