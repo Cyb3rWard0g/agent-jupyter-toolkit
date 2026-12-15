@@ -111,9 +111,8 @@ def make_document_transport(
         ```
 
     Note:
-        If no valid configuration is provided, returns a no-op transport that
-        provides minimal functionality without persistence (useful for execution-only
-        scenarios).
+        Request mode="none" for execution only. Other modes require a configured
+        document and reject missing paths.
     """
     mode = (mode or "").lower()
     if mode == "remote":

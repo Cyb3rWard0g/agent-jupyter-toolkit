@@ -1,6 +1,6 @@
 # Tools Reference
 
-The MCP Jupyter Notebook server exposes **43 core notebook tools** and optional tools for **saved datasets**, **PostgreSQL**, and **Azure Monitor Logs**. All tools are registered via `@mcp.tool()` with `ToolAnnotations` and accessible through any MCP client.
+The MCP Jupyter Notebook server exposes **45 core notebook tools** and optional tools for **saved datasets**, **PostgreSQL**, and **Azure Monitor Logs**. All tools are registered via `@mcp.tool()` with `ToolAnnotations` and accessible through any MCP client.
 
 > **Multi-notebook support:** Tools operating on a session accept an optional `notebook_path`. When omitted, they target the manager's default notebook. Lifecycle tools such as opening and closing require an explicit path.
 
@@ -117,7 +117,11 @@ error instead of appearing as an empty directory.
 
 ### `notebook_delete`
 
-Delete a notebook file and close its session if open. In **server** mode the file is removed via the Jupyter Contents API. In **local** mode it is removed from the filesystem. Idempotent — deleting an already-absent file still returns `ok: true`.
+The tool validates the target before closing an open session. Local deletion
+requires a regular `.ipynb` notebook within the configured roots and rejects
+symlinks. Server deletion rejects ambiguous paths and checks the Contents
+model for `type=notebook`. A missing notebook at an allowed path counts as
+success. A failed final save stops deletion.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -349,6 +353,7 @@ Replace a cell's source text using its stable ID without executing it. This is u
 |---|---|---|---|---|
 | `cell_id` | `string` | Yes | — | Stable Jupyter cell ID |
 | `source` | `string` | Yes | — | New source text for the cell |
+| `expected_source` | `string` | No | `null` | Reject the edit if the current source differs from the supplied text |
 
 **Returns:** `ok`, `cell_id`, `cell_index`, `source`
 
@@ -615,6 +620,16 @@ kernel must advertise `"debugger"` in its supported features.
 
 ---
 
+### `notebook_debug_events`
+
+Start listening before execution or send a DAP `initialize` request first.
+Each poll returns `ok`, a list of `events`, and the number `dropped` since the
+previous poll. The shared session keeps the most recent 64 events within
+a 1 MiB budget. Polling consumes them. The kernel must advertise `"debugger"`.
+The optional `notebook_path` selects the session.
+
+---
+
 ## Introspection
 
 ### `notebook_inspect`
@@ -779,13 +794,19 @@ mcp-jupyter-notebook --enable-tools postgresql
 
 Create a PostgreSQL client/connection in the notebook kernel. Installs `psycopg[binary]` and (optionally) `agent-data-toolkit[postgresql]`, then connects using a DSN or individual parameters.
 
-Connection details resolve in order:
+Prefer credentials in the kernel environment. For a borrowed kernel the
+tool rejects `dsn`, `password` and `use_mcp_env_dsn=True` before setup.
+Silent helper requests keep connection parameters out of ordinary input
+broadcasts and history. Other clients with execution rights can inspect the
+kernel's state, including its connection. SQL in visible query cells is saved
+in the notebook.
+
+The tool checks the following connection sources in order.
 
 1. Explicit `dsn` parameter
 2. MCP server env (when `use_mcp_env_dsn=True`): `PG_DSN` → `POSTGRES_DSN` → `DATABASE_URL`
 3. Kernel env vars: `PG_DSN` → `POSTGRES_DSN` → `DATABASE_URL`
-4. Individual libpq env vars: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`
-5. Explicit `host`/`port`/`database`/`user`/`password` parameters
+4. Individual connection parameters, with kernel libpq environment values for omitted fields
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

@@ -10,7 +10,8 @@ Example:
     from agent_jupyter_toolkit.kernel.session import create_session
     from agent_jupyter_toolkit.kernel.variables import VariableManager
 
-    session = await create_session()
+    session = create_session()
+    await session.start()
     var_manager = VariableManager(session)
 
     # Set a variable
@@ -21,6 +22,7 @@ Example:
 
     # List all variables
     vars_list = await var_manager.list()
+    await session.shutdown()
     ```
 """
 
@@ -38,15 +40,8 @@ from .variable_ops import VARIABLE_OPS
 
 class VariableManager:
     """
-    Language-agnostic variable manager for kernel variable operations.
-
-    This class provides a high-level interface for setting, getting, and listing
-    variables in a kernel session. It handles serialization and uses appropriate
-    code templates for different programming languages.
-
-    Attributes:
-        session: The kernel session used for code execution
-        language: Programming language of the target kernel
+    Manage JSON values on Python kernels with IPython expression support.
+    Silent requests keep helper inputs out of ordinary IOPub input broadcasts.
     """
 
     def __init__(self, session: "Session", language: str = "python"):

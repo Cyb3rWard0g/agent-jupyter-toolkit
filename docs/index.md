@@ -6,7 +6,7 @@ tools that interact with Jupyter kernels and notebooks.
 | Package | Description | PyPI |
 |---------|-------------|------|
 | **agent-jupyter-toolkit** | Domain library — kernel execution, notebook transports, utilities | `pip install agent-jupyter-toolkit` |
-| **mcp-jupyter-notebook** | MCP server — exposes 27 tools for AI agents via the Model Context Protocol | `pip install mcp-jupyter-notebook` |
+| **mcp-jupyter-notebook** | Exposes 45 core notebook tools via the Model Context Protocol | `pip install mcp-jupyter-notebook` |
 
 ---
 
@@ -32,13 +32,13 @@ The domain library that provides kernel management, notebook document transports
 
 ## MCP Server (`mcp-jupyter-notebook`)
 
-A thin MCP adapter that wraps the toolkit and exposes 43 core tools for AI agents.
+A thin MCP adapter that wraps the toolkit and exposes 45 core tools for AI agents.
 
 | Document | Description |
 |----------|-------------|
 | [Architecture](mcp-server/architecture.md) | Module layout, request lifecycle, lifespan management |
 | [Configuration](mcp-server/configuration.md) | CLI args, environment variables, transports, session modes |
-| [Tools Reference](mcp-server/tools.md) | All 43 core MCP tools with parameters, return values, and examples |
+| [Tools Reference](mcp-server/tools.md) | All 45 core MCP tools with parameters, return values, and examples |
 
 ---
 

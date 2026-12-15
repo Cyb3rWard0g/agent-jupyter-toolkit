@@ -162,6 +162,7 @@ should use explicit notebook paths when working through that shared manager.
 | `notebook_subshell_create` | Create a subshell when the kernel advertises support |
 | `notebook_subshell_list` | List active subshell IDs |
 | `notebook_subshell_delete` | Delete a subshell by ID |
+| `notebook_debug_events` | Subscribe to debugger events and consume a bounded batch with an overflow count |
 | `notebook_debug_request` | Send a Debug Adapter Protocol request to a capable kernel |
 
 ### Introspection
@@ -205,6 +206,8 @@ All settings can be passed as **CLI arguments** or **environment variables**. CL
 | `MCP_JUPYTER_SESSION_MODE` | `--mode` | `server` (remote Jupyter) or `local` | `server` |
 | `MCP_JUPYTER_BASE_URL` | `--base-url` | Jupyter server URL | — |
 | `MCP_JUPYTER_TOKEN` | `--token` | Jupyter API token | — |
+| `MCP_JUPYTER_NOTEBOOK_CWD` | `--notebook-cwd` | Launch local kernels in the notebook directory | `false` |
+| `MCP_JUPYTER_MAX_MESSAGE_BYTES` | `--max-message-bytes` | WebSocket limit per incoming message | `75497472` |
 | `MCP_JUPYTER_KERNEL_NAME` | `--kernel-name` | Kernel spec name | `python3` |
 | `MCP_JUPYTER_TRANSPORT_ENCRYPTION` | `--transport-encryption` | Local kernel CurveZMQ policy (`disabled`, `auto`, or `required`) | `disabled` |
 | `MCP_JUPYTER_NOTEBOOK_PATH` | `--notebook-path` | Notebook file path (`.ipynb`) | auto-generated |
