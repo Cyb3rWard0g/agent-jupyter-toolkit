@@ -55,7 +55,7 @@ High-level kernel session wrapping a `KernelTransport`.
 |--------|-----------|-------------|
 | `start()` | `async def start() -> None` | Start/attach to kernel |
 | `shutdown()` | `async def shutdown() -> None` | Release resources; terminate only an owned kernel/session |
-| `shutdown_kernel()` | `async def shutdown_kernel() -> None` | Explicitly terminate even a borrowed kernel |
+| `shutdown_kernel()` | `async def shutdown_kernel() -> None` | Terminate even a borrowed kernel, except with `kernel_allocation="session"` |
 | `is_alive()` | `async def is_alive() -> bool` | Kernel responsiveness check |
 | `session_info()` | `def session_info() -> SessionInfo` | IDs, ownership, generation, connection/encryption policy |
 

@@ -220,18 +220,27 @@ class ServerTransport(KernelTransport):
                     self.cfg.notebook_path,
                     self.cfg.kernel_name,
                 )
-                # POST /sessions may return an existing session with status 201.
-                # A server-assigned kernel ID lets us identify the winning creator.
-                reserved = await self._create_kernel(
-                    self.cfg.kernel_name, path=dirname(self.cfg.notebook_path)
-                )
-                try:
-                    sess = await self._create_session_for_path(self.cfg.notebook_path, reserved)
-                    if sess["kernel"]["id"] == reserved and sess.get("id"):
-                        self._owns_session = self._owns_kernel = True
-                finally:
-                    if not self._owns_kernel:
-                        await self._release_unused_kernel(reserved)
+                if self.cfg.kernel_allocation == "session":
+                    # A server may return a concurrent client's session even on
+                    # HTTP 201. Only the server controls this kernel's lifetime.
+                    sess = await self._create_session_for_path(self.cfg.notebook_path, None)
+                    if (
+                        sess.get("path") != self.cfg.notebook_path
+                        or not sess.get("id")
+                        or not (sess.get("kernel") or {}).get("id")
+                    ):
+                        raise RuntimeError("Server returned an unexpected notebook session")
+                else:
+                    reserved = await self._create_kernel(
+                        self.cfg.kernel_name, path=dirname(self.cfg.notebook_path)
+                    )
+                    try:
+                        sess = await self._create_session_for_path(self.cfg.notebook_path, reserved)
+                        if sess["kernel"]["id"] == reserved and sess.get("id"):
+                            self._owns_session = self._owns_kernel = True
+                    finally:
+                        if not self._owns_kernel:
+                            await self._release_unused_kernel(reserved)
             self._server_session_id = sess.get("id")
             self._kernel_id = sess["kernel"]["id"]
             self.kernel_name = sess["kernel"].get("name") or self.cfg.kernel_name
@@ -258,8 +267,8 @@ class ServerTransport(KernelTransport):
         await self._shutdown(force_kernel=False)
 
     async def shutdown_kernel(self) -> None:
-        """Explicitly terminate the remote kernel, including a borrowed kernel."""
-        await self._shutdown(force_kernel=True)
+        """Terminate the remote kernel unless the server manages session lifetimes."""
+        await self._shutdown(force_kernel=self.cfg.kernel_allocation != "session")
 
     async def _shutdown(self, *, force_kernel: bool) -> None:
         await self._close_websocket()
@@ -928,8 +937,8 @@ class ServerTransport(KernelTransport):
         except Exception as exc:
             logger.warning("Could not verify or release reserved kernel %s: %s", kernel_id, exc)
 
-    async def _create_session_for_path(self, path: str, kernel_id: str) -> dict:
-        """Request a session bound to the kernel we reserved for this notebook."""
+    async def _create_session_for_path(self, path: str, kernel_id: str | None) -> dict:
+        """Request a notebook session by reserved ID or server-allocated kernel name."""
         assert self._session is not None
         async with self._session.post(
             f"{self._base}/api/sessions",
@@ -937,7 +946,9 @@ class ServerTransport(KernelTransport):
                 "path": path,
                 "type": "notebook",
                 "name": basename(path),
-                "kernel": {"id": kernel_id},
+                "kernel": {"id": kernel_id}
+                if kernel_id is not None
+                else {"name": self.cfg.kernel_name},
             },
         ) as response:
             response.raise_for_status()

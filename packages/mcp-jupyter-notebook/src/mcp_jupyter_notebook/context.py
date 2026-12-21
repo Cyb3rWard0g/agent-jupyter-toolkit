@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from agent_jupyter_toolkit.kernel.types import DEFAULT_MAX_MESSAGE_BYTES
-from agent_jupyter_toolkit.notebook import NotebookWorkspace, NotebookWorkspaceConfig
-
-if TYPE_CHECKING:
-    from agent_jupyter_toolkit.kernel.types import DEFAULT_MAX_MESSAGE_BYTES
-from agent_jupyter_toolkit.notebook import NotebookSession
+from agent_jupyter_toolkit.kernel.types import DEFAULT_KERNEL_ALLOCATION, DEFAULT_MAX_MESSAGE_BYTES
+from agent_jupyter_toolkit.notebook import (
+    NotebookSession,
+    NotebookWorkspace,
+    NotebookWorkspaceConfig,
+)
 
 
 class SessionManager(NotebookWorkspace):
@@ -25,6 +25,7 @@ class SessionManager(NotebookWorkspace):
             NotebookWorkspaceConfig(
                 mode=config["mode"],
                 kernel_name=config.get("kernel_name", "python3"),
+                kernel_allocation=config.get("kernel_allocation", DEFAULT_KERNEL_ALLOCATION),
                 base_url=config.get("base_url"),
                 token=config.get("token"),
                 headers=config.get("headers"),

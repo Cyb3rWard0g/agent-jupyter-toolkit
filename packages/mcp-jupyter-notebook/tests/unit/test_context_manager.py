@@ -35,6 +35,7 @@ def test_mcp_configuration_builds_the_same_core_server_transports(monkeypatch):
             "token": "test-token",
             "headers": headers,
             "kernel_name": "custom-python",
+            "kernel_allocation": "session",
             "prefer_collab": False,
             "collaboration_mode": "required",
             "transport": "streamable-http",
@@ -52,6 +53,7 @@ def test_mcp_configuration_builds_the_same_core_server_transports(monkeypatch):
         headers={"X-Test": "original"},
         max_message_bytes=1234567,
         kernel_name="custom-python",
+        kernel_allocation="session",
         notebook_path="analysis.ipynb",
     )
     create_document.assert_called_once_with(

@@ -3,6 +3,7 @@ import json
 import os
 import uuid
 
+import aiohttp
 import pytest
 
 from agent_jupyter_toolkit.kernel import (
@@ -141,6 +142,35 @@ async def test_notebook_session_reuse_and_borrowed_shutdown_preserves_kernel():
     finally:
         await borrower.shutdown()
         await owner.shutdown()
+
+
+@skip_server
+async def test_server_allocated_kernel_survives_explicit_shutdown():
+    server = ServerConfig(
+        base_url=os.environ["JAT_SERVER_URL"].rstrip("/"),
+        token=os.getenv("JAT_SERVER_TOKEN"),
+        notebook_path=f"session-{uuid.uuid4().hex}.ipynb",
+        kernel_allocation="session",
+    )
+    config = SessionConfig(mode="server", server=server)
+    session = create_session(config)
+    await session.start()
+    info = session.session_info()
+    try:
+        assert info.server_session_id and info.kernel_id
+        assert not info.owns_kernel and not info.owns_session
+        assert (await session.execute("value = 42", timeout=10)).status == "ok"
+        await session.shutdown_kernel()
+        async with create_session(config) as other:
+            assert other.session_info().kernel_id == info.kernel_id
+            assert (await other.execute("print(value)", timeout=10)).stdout == "42\n"
+    finally:
+        await session.shutdown()
+        # The test server retains the session after both clients disconnect.
+        headers = {"Authorization": f"token {server.token}"} if server.token else {}
+        async with aiohttp.ClientSession(headers=headers) as http:
+            async with http.delete(f"{server.base_url}/api/sessions/{info.server_session_id}") as r:
+                r.raise_for_status()
 
 
 @skip_server

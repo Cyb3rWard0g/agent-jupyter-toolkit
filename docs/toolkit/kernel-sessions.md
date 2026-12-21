@@ -62,7 +62,7 @@ management:
 ```python
 async with create_session(config) as session:
     result = await session.execute("print('hello')")
-# a kernel created by this session is shut down here; a borrowed kernel is preserved
+# The client releases kernels it owns and detaches from borrowed kernels.
 ```
 
 Or manage manually:
@@ -311,10 +311,16 @@ print(identity.kernel_generation, identity.encryption_enabled)
 borrowed kernels. Use `shutdown_kernel()` for an explicit destructive shutdown
 of an attached kernel. Remote notebook sessions reuse the unique Sessions API
 kernel for `ServerConfig.notebook_path`. Ambiguous duplicates raise an error.
-When a session is missing, the client reserves a kernel in the notebook's
-directory and compares the returned kernel ID with that reservation. If
-another opener wins, the client borrows its kernel and releases the unused
-reservation. Normal cleanup rechecks server bindings before deletion.
+With the default `kernel_allocation="reserved"`, the client reserves a kernel
+for a new notebook session and checks the returned kernel ID. If another
+client opened the notebook first, the toolkit releases the unused reservation
+and attaches to the existing kernel.
+
+Set `kernel_allocation="session"` and `notebook_path="example.ipynb"` in `ServerConfig`
+when the server allocates kernels through its Sessions API. The request specifies
+the kernel name. The server owns the session and kernel, so both `shutdown()`
+and `shutdown_kernel()` detach the client and leave the kernel running. Configure
+idle cleanup on the server. This option requires a remote notebook path.
 
 ## Variable Management
 

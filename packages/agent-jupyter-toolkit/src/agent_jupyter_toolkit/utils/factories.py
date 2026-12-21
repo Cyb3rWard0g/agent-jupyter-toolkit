@@ -8,7 +8,12 @@ and use sensible defaults for typical AI agent workflows.
 import logging
 
 from ..kernel import ServerConfig, SessionConfig, create_session
-from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES
+from ..kernel.types import (
+    DEFAULT_KERNEL_ALLOCATION,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    KernelAllocation,
+    validate_kernel_allocation,
+)
 from ..notebook import make_document_transport
 from ..notebook.transport import NotebookDocumentTransport
 
@@ -36,6 +41,7 @@ def create_kernel(
     notebook_path: str | None = None,
     headers: dict[str, str] | None = None,
     max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+    kernel_allocation: KernelAllocation = DEFAULT_KERNEL_ALLOCATION,
 ):
     """
     Create a kernel session with simplified parameters.
@@ -49,6 +55,7 @@ def create_kernel(
         base_url: For remote mode, Jupyter server URL
         token: For remote mode, API token
         notebook_path: For remote mode, bind to specific notebook
+        kernel_allocation: Use "session" for server-managed notebook kernels
         headers: For remote mode, extra HTTP headers
 
     Returns:
@@ -59,12 +66,14 @@ def create_kernel(
         kernel = create_kernel("local")
 
         # Remote kernel
+        import os
         kernel = create_kernel(
             "remote",
             base_url="http://localhost:8888",
-            token="abc123"
+            token=os.environ["JUPYTER_TOKEN"]
         )
     """
+    validate_kernel_allocation(kernel_allocation, server=mode in ("remote", "server"))
     if mode == "local":
         if any(option is not None for option in (base_url, token, headers, notebook_path)):
             raise ValueError("Server options are incompatible with local mode")
@@ -105,6 +114,7 @@ def create_kernel(
                     headers=headers,
                     kernel_name=kernel_name,
                     notebook_path=notebook_path,
+                    kernel_allocation=kernel_allocation,
                     startup_timeout=startup_timeout,
                     max_output_bytes=max_output_bytes,
                     max_message_bytes=max_message_bytes,
@@ -154,10 +164,11 @@ def create_notebook_transport(
         doc = create_notebook_transport("local", "analysis.ipynb")
 
         # Remote notebook (Contents API)
+        import os
         doc = create_notebook_transport(
             "remote", "analysis.ipynb",
             base_url="http://localhost:8888",
-            token="abc123"
+            token=os.environ["JUPYTER_TOKEN"]
         )
 
         # Collaborative notebook

@@ -17,7 +17,11 @@ Or programmatically::
 import argparse
 import asyncio
 
-from agent_jupyter_toolkit.kernel.types import TRANSPORT_ENCRYPTION_MODES
+from agent_jupyter_toolkit.kernel.types import (
+    DEFAULT_KERNEL_ALLOCATION,
+    KERNEL_ALLOCATION_MODES,
+    TRANSPORT_ENCRYPTION_MODES,
+)
 
 from .context import AppContext
 
@@ -46,6 +50,11 @@ def main() -> None:
         "--kernel-name",
         default=None,
         help="Kernel name (default: python3)",
+    )
+    parser.add_argument(
+        "--kernel-allocation",
+        choices=KERNEL_ALLOCATION_MODES,
+        help=f"Use session for server-managed kernels (default: {DEFAULT_KERNEL_ALLOCATION})",
     )
     parser.add_argument(
         "--notebook-cwd",

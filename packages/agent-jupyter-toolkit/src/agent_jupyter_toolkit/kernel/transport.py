@@ -38,7 +38,7 @@ class KernelTransport:
         ...
 
     async def shutdown_kernel(self) -> None:
-        """Explicitly terminate the kernel, even when this client borrowed it."""
+        """Terminate borrowed kernels too, unless the server manages their lifetime."""
         ...
 
     async def is_alive(self) -> bool:

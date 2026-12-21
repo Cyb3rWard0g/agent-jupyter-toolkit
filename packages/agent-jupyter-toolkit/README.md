@@ -78,11 +78,11 @@ descriptions/input schemas and invoke a selected action directly:
 from agent_jupyter_toolkit.actions import NotebookActions
 from agent_jupyter_toolkit.notebook import NotebookWorkspace
 
-async def investigate():
+async def run_example():
     async with NotebookWorkspace() as workspace:
         actions = NotebookActions(workspace)
         definitions = actions.definitions()
-        await actions.invoke("open", {"notebook_path": "investigation.ipynb"})
+        await actions.invoke("open", {"notebook_path": "example.ipynb"})
         await actions.invoke("code_run", {"code": "value = 21"})
         result = await actions.invoke("code_run", {"code": "print(value * 2)"})
         return result
@@ -191,7 +191,7 @@ For server-backed and notebook scenarios, see the [quickstarts/](quickstarts/) d
 | `session_info()` | Non-secret kernel/session IDs, ownership, generation, and encryption state |
 | `is_alive()` | Health check |
 | `start()` / `shutdown()` | Start and close; shutdown terminates only resources created by this client |
-| `shutdown_kernel()` | Explicitly terminate a kernel, including a borrowed one |
+| `shutdown_kernel()` | Terminate the kernel unless the server manages its lifetime with `kernel_allocation="session"` |
 
 ### Notebook Document Transport
 
