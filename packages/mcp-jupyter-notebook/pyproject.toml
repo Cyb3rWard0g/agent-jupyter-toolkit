@@ -24,7 +24,7 @@ classifiers = [
 keywords = ["Jupyter", "MCP", "agents", "notebooks", "model-context-protocol"]
 
 dependencies = [
-  "agent-jupyter-toolkit[actions]>=0.11.0",
+  "agent-jupyter-toolkit[actions]>=0.12.0",
   "mcp>=1.26.0,<3",
 ]
 
@@ -33,11 +33,11 @@ mcp-jupyter-notebook = "mcp_jupyter_notebook:main"
 
 [project.optional-dependencies]
 local = [
-  "agent-jupyter-toolkit[local]>=0.11.0",
+  "agent-jupyter-toolkit[local]>=0.12.0",
 ]
 
 dataframe = [
-  "agent-jupyter-toolkit[dataframe]>=0.11.0",
+  "agent-jupyter-toolkit[dataframe]>=0.12.0",
 ]
 
 postgres = [
