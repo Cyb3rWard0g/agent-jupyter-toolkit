@@ -74,7 +74,7 @@ logs = AzureMonitorLogsClient.from_info(
 @pytest_asyncio.fixture
 async def notebook(tmp_path):
     async with NotebookWorkspace(NotebookWorkspaceConfig(mode="local")) as workspace:
-        path = str(tmp_path / "investigation.ipynb")
+        path = str(tmp_path / "example.ipynb")
         session = await workspace.open(path)
         setup = await session.kernel.execute(BOOTSTRAP)
         assert setup.status == "ok", setup.stderr
