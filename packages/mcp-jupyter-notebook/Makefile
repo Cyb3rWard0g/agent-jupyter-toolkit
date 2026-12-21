@@ -4,7 +4,8 @@ SHELL=/bin/bash
 
 .PHONY: clean build
 
-VERSION = 0.1
+VERSION ?= $(patsubst v%,%,$(shell git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null))
+IMAGE ?= ghcr.io/cyb3rward0g/mcp-jupyter-notebook
 
 default: all ## default target is all
 
@@ -29,25 +30,24 @@ build: ## build the package
 clean: ## clean build artifacts
 	rm -rf dist/ build/ *.egg-info src/*.egg-info
 
-build-docker: ## build the docker image
-	docker buildx build --platform linux/amd64,linux/arm64 --push -t cyb3rward0g/mcp-jupyter-notebook:${VERSION} .
-	docker buildx build --platform linux/amd64,linux/arm64 --push -t cyb3rward0g/mcp-jupyter-notebook:latest .
-	@exec echo open https://hub.docker.com/r/cyb3rward0g/mcp-jupyter-notebook/tags
+.PHONY: check-version build-docker start-docker pull-docker push-docker
+check-version:
+	@test -n "$(VERSION)" || { echo "Check out a release tag or pass VERSION to make" >&2; exit 1; }
 
-start-docker: ## start the mcp server in docker
-	docker run -i --rm \
-	  -e JUPYTER_BASE_URL=http://localhost:8888 \
-	  -e JUPYTER_TOKEN=MY_TOKEN \
-	  --network=host \
-	  cyb3rward0g/mcp-jupyter-notebook:latest
+build-docker: check-version ## build and publish the multi-platform image
+	docker buildx build --platform linux/amd64,linux/arm64 --push \
+	  --build-arg VERSION="$(VERSION)" -t "$(IMAGE):$(VERSION)" -t "$(IMAGE):latest" .
+
+start-docker: ## start the MCP server using the caller's Jupyter settings
+	docker run -i --rm --network=host \
+	  -e MCP_JUPYTER_BASE_URL -e MCP_JUPYTER_TOKEN "$(IMAGE):latest"
 
 pull-docker: ## pull the latest docker image
-	docker image pull cyb3rward0g/mcp-jupyter-notebook:latest
+	docker image pull "$(IMAGE):latest"
 
-push-docker: ## push the docker image to the registry
-	docker push cyb3rward0g/mcp-jupyter-notebook:${VERSION}
-	docker push cyb3rward0g/mcp-jupyter-notebook:latest
-	@exec echo open https://hub.docker.com/r/cyb3rward0g/mcp-jupyter-notebook/tags
+push-docker: check-version ## push the docker image to the registry
+	docker push "$(IMAGE):$(VERSION)"
+	docker push "$(IMAGE):latest"
 
 publish-pypi: ## publish the pypi package
 	rm -rf dist/ && python -m build

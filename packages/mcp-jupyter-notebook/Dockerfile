@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 # Version injected at build time so hatch-vcs works without .git history.
-# Usage: docker build --build-arg VERSION=0.3.0 .
+# Usage: docker build --build-arg VERSION="$VERSION" .
 ARG VERSION
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
@@ -18,6 +18,6 @@ RUN python -m pip install --upgrade pip wheel setuptools && pip --version
 ARG MCP_INSTALL_EXTRAS
 RUN pip install --no-cache-dir ".${MCP_INSTALL_EXTRAS:+[$MCP_INSTALL_EXTRAS]}"
 
-EXPOSE 4040
+EXPOSE 8000
 
 ENTRYPOINT ["python", "-m", "mcp_jupyter_notebook"]
