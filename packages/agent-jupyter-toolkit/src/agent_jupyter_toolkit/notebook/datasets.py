@@ -7,6 +7,7 @@ import hashlib
 import json
 import keyword
 import re
+import textwrap
 import uuid
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -26,6 +27,7 @@ from ._dataset_store import (
     encode,
 )
 from .types import CellDeletedError, CellSourceChangedError
+from .utils import to_nbformat_outputs
 
 if TYPE_CHECKING:
     from .session import NotebookSession
@@ -79,21 +81,24 @@ def _plan(
     }
 
 
-def _guarded_load(path: str, dataset_id: str, plan: dict[str, Any]) -> str:
+def _legacy_loader(
+    path: str, dataset_id: str, plan: dict[str, Any], digest: str | None = None
+) -> str:
+    """Recognize old loaders or upgrade them while retaining their inline metadata."""
     name, metadata = plan["name"], plan["metadata"]
-    return (
+    if digest is None:
+        read = f"{name} = __import__('pandas').read_parquet({path!r}, engine='pyarrow')\n"
+    else:
+        read = _loader(path, name, digest).removesuffix(_preview(name))
+    code = (
         "# Load the saved notebook dataset.\n"
         f"if {name!r} not in globals():\n"
-        f"    {name} = __import__('pandas').read_parquet({path!r}, engine='pyarrow')\n"
+        f"{textwrap.indent(read, '    ')}"
         f"    {name}.attrs['notebook_import'] = {metadata!r}\n"
         f"    {name}.attrs['ajt_dataset_id'] = {dataset_id!r}\n"
         f"elif getattr({name}, 'attrs', {{}}).get('ajt_dataset_id') != {dataset_id!r}:\n"
         "    raise ValueError('The dataset variable name is already in use.')\n"
     )
-
-
-def _legacy_loader(path: str, dataset_id: str, plan: dict[str, Any]) -> str:
-    code = _guarded_load(path, dataset_id, plan)
     query = plan["metadata"].get("query")
     if isinstance(query, str):
         query = query.replace("\x00", "\\0")
@@ -105,8 +110,30 @@ def _preview(name: str) -> str:
     return f"{name}.head(5)\n"
 
 
-def _loader(path: str, name: str) -> str:
+def _loader(path: str, name: str, digest: str | None = None) -> str:
     directory, filename = path[: -len(PureWindowsPath(path).name)], PureWindowsPath(path).name
+    if digest is not None:
+        # Read the same file descriptor that was verified. The replay kernel
+        # only needs pandas and pyarrow, even if the adapter mount differs.
+        return (
+            f"def _read_{name}():\n"
+            "    import pandas as pd\n"
+            "    from builtins import open, ValueError\n"
+            "    from hashlib import file_digest\n"
+            "    with open(\n"
+            f"        {directory!r}\n"
+            f"        {filename!r}, 'rb',\n"
+            "    ) as snapshot:\n"
+            f"        if file_digest(snapshot, 'sha256').hexdigest() != {digest!r}:\n"
+            "            raise ValueError('The saved notebook dataset changed.')\n"
+            "        snapshot.seek(0)\n"
+            "        return pd.read_parquet(snapshot, engine='pyarrow')\n\n"
+            "try:\n"
+            f"    {name} = _read_{name}()\n"
+            "finally:\n"
+            f"    del _read_{name}\n\n" + _preview(name)
+        )
+    # Recognize the previous unpinned source on a good retry.
     return (
         "import pandas as pd\n\n"
         f"{name} = pd.read_parquet(\n"
@@ -117,16 +144,45 @@ def _loader(path: str, name: str) -> str:
     )
 
 
-def _query_cell(cells: list[dict[str, Any]], tag: str) -> str | None:
-    return next(
-        (
-            cell["id"]
-            for cell in cells
-            if cell.get("cell_type") == "markdown"
-            and tag in cell.get("metadata", {}).get("tags", [])
-        ),
-        None,
-    )
+def _guarded_load(
+    path: str, dataset_id: str, plan: dict[str, Any], digest: str, has_attrs: bool
+) -> str:
+    """Check the snapshot and live frame in a private namespace before binding."""
+    code = _loader(path, "frame", digest).removesuffix(_preview("frame"))
+    if not has_attrs:
+        code += "frame.attrs.update(expected)\n"
+    code += """
+if (len(frame) != rows or list(frame.columns) != columns
+        or any(frame.attrs.get(k) != v for k, v in expected.items())):
+    raise ValueError('The saved notebook dataset does not match the capture.')
+if name in namespace:
+    current = namespace[name]
+    if (not frame.equals(current)
+            or any(current.attrs.get(k) != v for k, v in expected.items())):
+        raise ValueError('The dataset variable changed or is already in use.')
+else:
+    namespace[name] = frame
+"""
+    args = {
+        "rows": plan["row_count"],
+        "columns": plan["columns"],
+        "name": plan["name"],
+        "expected": {"notebook_import": plan["metadata"], "ajt_dataset_id": dataset_id},
+    }
+    return f"exec({code!r}, {{'namespace': globals(), **{args!r}}})\n" + _preview(plan["name"])
+
+
+def _query_cell(cells: list[dict[str, Any]], tag: str, markdown: str) -> str | None:
+    tagged = [cell for cell in cells if tag in cell.get("metadata", {}).get("tags", [])]
+    if not tagged:
+        return None
+    cell = tagged[0]
+    source = cell.get("source")
+    if isinstance(source, list):
+        source = "".join(source)
+    if len(tagged) != 1 or cell.get("cell_type") != "markdown" or source != markdown:
+        raise CaptureError("dataset_query_changed")
+    return cell["id"]
 
 
 class NotebookDatasets:
@@ -168,14 +224,16 @@ class NotebookDatasets:
 
     @staticmethod
     async def _persist(session: NotebookSession, **expected: Any) -> None:
-        # File and Contents transports write synchronously. Collaboration may
-        # need a server-side save before the notebook can survive a reconnect.
+        # Collaboration may need a server-side save. A local file transport
+        # may have a debounced write that must finish before acknowledging.
         wait = getattr(session.doc, "wait_until_persisted", None)
-        if wait is not None:
-            try:
+        try:
+            if wait is not None:
                 await wait(**expected)
-            except (ClientError, OSError, RuntimeError) as exc:
-                raise CaptureError("dataset_notebook_save_unconfirmed") from exc
+            elif flush := getattr(session.doc, "flush", None):
+                await flush()
+        except (ClientError, OSError, RuntimeError) as exc:
+            raise CaptureError("dataset_notebook_save_unconfirmed") from exc
 
     def _capture(self, notebook_id: str, dataset_id: str) -> DatasetCapture:
         if not re.fullmatch(r"[a-f0-9]{64}", dataset_id):
@@ -233,12 +291,12 @@ class NotebookDatasets:
         try:
             notebook_id = await self._notebook_id(session)
             capture = self._capture(notebook_id, dataset_id)
-            saved_plan, has_attrs = await asyncio.to_thread(capture.commit, batch_count)
+            saved_plan, has_attrs, digest = await asyncio.to_thread(capture.commit, batch_count)
             plan = _plan(**saved_plan)
             relative_path = capture.path.relative_to(self.root)
             async with self._async_lock(capture.directory / ".loader.lock", timeout=90):
                 cell_id, query_cell_id = await self._load(
-                    session, relative_path, dataset_id, plan, has_attrs
+                    session, relative_path, dataset_id, plan, has_attrs, digest
                 )
         except CaptureError as exc:
             return {**_failure(exc), "dataset_id": dataset_id}
@@ -266,22 +324,41 @@ class NotebookDatasets:
         dataset_id: str,
         plan: dict[str, Any],
         has_attrs: bool,
+        digest: str,
     ) -> tuple[str, str | None]:
         file = str(self.kernel_root.joinpath(*path.parts))
         legacy_source = _legacy_loader(file, dataset_id, plan)
         name = plan["name"]
-        source = _loader(file, name) if has_attrs else legacy_source
-        recent_loader = (
-            source.removesuffix(_preview(name)) + f"{name}.info(verbose=False)\n" + _preview(name)
+        source = (
+            _loader(file, name, digest)
+            if has_attrs
+            else _legacy_loader(file, dataset_id, plan, digest)
         )
-        known_sources = (source, legacy_source, recent_loader) if has_attrs else (source,)
-        guarded = _guarded_load(file, dataset_id, plan) + _preview(name) if has_attrs else source
+        previous = _loader(file, name)
+        recent_loader = (
+            previous.removesuffix(_preview(name)) + f"{name}.info(verbose=False)\n" + _preview(name)
+        )
+        known_sources = (source, legacy_source)
+        if has_attrs:
+            known_sources += (previous, recent_loader)
+        guarded = _guarded_load(file, dataset_id, plan, digest, has_attrs)
         query_cell_id = None
+        query = plan["metadata"].get("query")
+        tag = f"ajt-query-{dataset_id}"
+        markdown = None
+        if has_attrs and isinstance(query, str) and query.strip():
+            markdown = "## Captured query\n\n" + "\n".join(
+                f"    {line}" for line in query.splitlines()
+            )
         async with session._workflow_lock:
             document = await session.doc.fetch()
+            if markdown is not None:
+                query_cell_id = _query_cell(document["cells"], tag, markdown)
             for cell in document["cells"]:
                 marker = cell.get("metadata", {}).get(_CELL_DATASET)
                 if isinstance(marker, dict) and marker.get("dataset_id") == dataset_id:
+                    if marker.get("sha256", digest) != digest:
+                        raise CaptureError("dataset_changed")
                     cell_id = cell["id"]
                     cell_source = cell.get("source")
                     if isinstance(cell_source, list):
@@ -305,23 +382,16 @@ class NotebookDatasets:
                             "path": path.as_posix(),
                             "format": "parquet",
                             "row_count": plan["row_count"],
+                            "sha256": digest,
                         }
                     },
                 )
-            query = plan["metadata"].get("query")
-            if has_attrs and isinstance(query, str) and query.strip():
-                tag = f"ajt-query-{dataset_id}"
-                query_cell_id = _query_cell(document["cells"], tag)
+            if markdown is not None and query_cell_id is None:
+                index = await session.doc.resolve_cell_index(cell_id)
+                await session.doc.insert_markdown_cell(index, markdown, tags=[tag])
+                query_cell_id = _query_cell((await session.doc.fetch())["cells"], tag, markdown)
                 if query_cell_id is None:
-                    index = await session.doc.resolve_cell_index(cell_id)
-                    markdown = "## Captured query\n\n" + "\n".join(
-                        f"    {line}" for line in query.splitlines()
-                    )
-                    await session.doc.insert_markdown_cell(index, markdown, tags=[tag])
-                    query_cell_id = _query_cell((await session.doc.fetch())["cells"], tag)
-                    if query_cell_id is None:
-                        raise CaptureError("dataset_notebook_save_unconfirmed")
-                await self._persist(session, cell_id=query_cell_id)
+                    raise CaptureError("dataset_notebook_save_unconfirmed")
             try:
                 cell_index = await session.doc.resolve_cell_index(cell_id)
                 result = await session._execute_with_streaming(
@@ -329,7 +399,19 @@ class NotebookDatasets:
                 )
             except KernelDisconnectedError as exc:
                 raise CaptureError("dataset_load_unconfirmed") from exc
-            await self._persist(session, cell_id=cell_id)
+            # The loader ID exists before execution. Confirm the output and
+            # recorded query in the same stored revision before acknowledging.
+            expected = {
+                cell_id: {
+                    "cell_type": "code",
+                    "source": source,
+                    "execution_count": result.execution_count,
+                    "outputs": to_nbformat_outputs(result),
+                }
+            }
+            if query_cell_id is not None:
+                expected[query_cell_id] = {"cell_type": "markdown", "source": markdown}
+            await self._persist(session, expected_cells=expected)
         if result.timed_out or result.outcome == "unknown" or result.persistence_status == "error":
             raise CaptureError("dataset_load_unconfirmed")
         if result.status != "ok":

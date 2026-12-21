@@ -28,9 +28,7 @@ def apply():
             return {"ok": False, "error_code": "operation_conflict"}
         if name not in namespace or namespace[name] is not saved_frame():
             return {"ok": False, "error_code": "table_unavailable"}
-        return receipt
-
-    if name in namespace:
+    elif name in namespace:
         return {"ok": False, "error_code": "name_conflict"}
 
     try:
@@ -41,6 +39,12 @@ def apply():
     table = inputs["table"]
     frame = DataFrame.from_records(table["rows"], columns=table["columns"])
     frame.attrs["notebook_import"] = table["metadata"]
+    if saved is not None:
+        current = namespace[name]
+        if (not frame.equals(current)
+                or current.attrs.get("notebook_import") != table["metadata"]):
+            return {"ok": False, "error_code": "table_unavailable"}
+        return receipt
     receipt = {
         "ok": True, "table": name, "row_count": len(frame),
         "column_count": len(table["columns"]),

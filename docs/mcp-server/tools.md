@@ -741,8 +741,9 @@ The DataFrame and its receipt live in the kernel. Follow-up notebook tools can
 use the DataFrame to produce summaries, charts, or other outputs. Retry with
 the same operation ID and request in the same notebook and live kernel to
 recover that receipt. Changed requests and writes
-over existing variables are rejected. If the original table has been replaced
-or removed, the retry reports `table_unavailable`. Restarting the kernel clears
+over existing variables are rejected. A retry returns `table_unavailable`
+if the table was removed, replaced, edited in place or its import metadata
+changed. Other DataFrame attributes are preserved. Restarting the kernel clears
 its tables and receipts. The payload limit is 512 KiB of encoded JSON.
 
 ---
@@ -768,6 +769,13 @@ and displays up to five rows with `head(5)`. The notebook saves this
 preview as cell output. If the metadata includes a query, the notebook records
 it in a Markdown cell above the loader. A retry can finish loading a published
 capture if the kernel or notebook save failed.
+
+The loader verifies the saved file's SHA-256 digest before reading it. On a
+retry, the tool checks the row count, ordered columns, values and import
+metadata before reusing a live DataFrame. A changed query cell returns
+`dataset_query_changed`. The tool preserves the edited cell. A successful
+commit confirms that the notebook saved the executed loader and any
+associated query in the same revision.
 
 Use the DataFrame for later code cells. To replay the notebook with a clean
 kernel, call `notebook_restart_and_run_all` or use JupyterLab's **Restart Kernel

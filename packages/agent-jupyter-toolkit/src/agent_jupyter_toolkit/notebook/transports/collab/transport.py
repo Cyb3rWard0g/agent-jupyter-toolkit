@@ -26,8 +26,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
 import aiohttp
+import nbformat
 import pycrdt
 from jupyter_ydoc import YNotebook
+from nbformat.v4.rwbase import rejoin_lines
 
 from ....kernel.types import DEFAULT_MAX_MESSAGE_BYTES
 from ...cells import CellMove, cell_index
@@ -546,7 +548,11 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
             return self._overlay_metadata_maps(value or {})
 
     async def wait_until_persisted(
-        self, *, metadata: dict[str, Any] | None = None, cell_id: str | None = None
+        self,
+        *,
+        metadata: dict[str, Any] | None = None,
+        cell_id: str | None = None,
+        expected_cells: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Confirm selected collaborative changes reached the stored notebook.
 
@@ -563,6 +569,24 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
         request = encoder.to_bytes()
         url = f"{self._base}/api/contents/{quote(self._path)}"
 
+        def stored(cells: list[dict[str, Any]]) -> bool:
+            if cell_id is not None and not any(cell.get("id") == cell_id for cell in cells):
+                return False
+            if not expected_cells:
+                return True
+            # Notebook JSON may split multiline source, streams and MIME text.
+            # Normalize only the requested cells, including any preview outputs.
+            selected = [cell for cell in cells if cell.get("id") in expected_cells]
+            if len(selected) != len(expected_cells):
+                return False
+            normalized = rejoin_lines(nbformat.from_dict({"cells": selected})).cells
+            actual = {cell["id"]: cell for cell in normalized}
+            return actual.keys() == expected_cells.keys() and all(
+                actual[key].get(field) == value
+                for key, fields in expected_cells.items()
+                for field, value in fields.items()
+            )
+
         async with asyncio.timeout(10):
             while True:
                 if not self._http or not self._ws or self._ws.closed:
@@ -574,7 +598,7 @@ class CollabYjsDocumentTransport(NotebookDocumentTransport):
                 cells = contents.get("cells", [])
                 if all(
                     file_metadata.get(key) == value for key, value in (metadata or {}).items()
-                ) and (cell_id is None or any(cell.get("id") == cell_id for cell in cells)):
+                ) and stored(cells):
                     return
                 await self._ws.send_bytes(request)
                 await asyncio.sleep(0.2)
