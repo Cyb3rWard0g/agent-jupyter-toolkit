@@ -193,7 +193,7 @@ query→DataFrame workflows. Enable them with:
 ```bash
 # Env var
 export MCP_JUPYTER_ENABLE_TOOLS=postgresql
-mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token my-token
+mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token "$JUPYTER_TOKEN"
 
 # Or CLI flag
 mcp-jupyter-notebook --enable-tools postgresql --mode server ...
@@ -209,11 +209,16 @@ The quickstarts directory includes a ready-made Compose setup:
 
 ```bash
 cd packages/mcp-jupyter-notebook/quickstarts
-docker compose --profile postgres up -d
+# Create a private .env once and keep it for the lifetime of this database volume.
+if [ ! -f .env ]; then
+  (umask 077 && sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env)
+fi
+docker compose --profile postgres up -d --build
+docker compose exec jupyter jupyter server list
 ```
 
 This starts:
-- **Jupyter** at `http://localhost:8888` (token: `mcp-dev-token`)
+- **Jupyter** at `http://localhost:8888` with the token shown by `jupyter server list`
 - **PostgreSQL** with a seeded `demo_users` table (alice, bob, carol)
 
 Then configure your editor’s MCP client:
@@ -221,6 +226,9 @@ Then configure your editor’s MCP client:
 ```jsonc
 // .vscode/mcp.json (VS Code example)
 {
+  "inputs": [
+    {"id": "jupyterToken", "type": "promptString", "description": "Jupyter token", "password": true}
+  ],
   "servers": {
     "mcp-jupyter-notebook": {
       "type": "stdio",
@@ -228,7 +236,7 @@ Then configure your editor’s MCP client:
       "env": {
         "MCP_JUPYTER_SESSION_MODE": "server",
         "MCP_JUPYTER_BASE_URL": "http://localhost:8888",
-        "MCP_JUPYTER_TOKEN": "mcp-dev-token",
+        "MCP_JUPYTER_TOKEN": "${input:jupyterToken}",
         "MCP_JUPYTER_NOTEBOOK_PATH": "agent_notebook_demo.ipynb",
         "MCP_JUPYTER_ENABLE_TOOLS": "postgresql"
       }

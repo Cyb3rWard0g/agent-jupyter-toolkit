@@ -19,6 +19,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -36,12 +37,14 @@ load_dotenv(DEMO_DIR / ".env")
 PG_HOST = os.getenv("PG_HOST", "localhost")
 PG_PORT = os.getenv("PG_PORT", "5432")
 PG_USER = os.getenv("PG_USER", "postgres")
-PG_PASSWORD = os.getenv("PG_PASSWORD", "postgres")
+PG_PASSWORD = os.getenv("PG_PASSWORD") or os.getenv("POSTGRES_PASSWORD")
+if not PG_PASSWORD:
+    sys.exit("Set PG_PASSWORD or POSTGRES_PASSWORD in the demo .env file")
 PG_DATABASE = os.getenv("PG_DATABASE", "devicelogon")
 PG_SSLMODE = os.getenv("PG_SSLMODE", "disable")
 
 DSN = (
-    f"postgresql://{PG_USER}:{PG_PASSWORD}"
+    f"postgresql://{quote(PG_USER, safe='')}:{quote(PG_PASSWORD, safe='')}"
     f"@{PG_HOST}:{PG_PORT}/{PG_DATABASE}"
     f"?sslmode={PG_SSLMODE}"
 )

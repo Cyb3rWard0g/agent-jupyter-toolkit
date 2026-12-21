@@ -73,7 +73,7 @@ async with NotebookSession(kernel=kernel, doc=doc) as nb:
 mcp-jupyter-notebook --mode local --kernel-name python3
 
 # Run the MCP server (server mode — connects to Jupyter)
-mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token my-token
+mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token "$JUPYTER_TOKEN"
 ```
 
 ## Requirements

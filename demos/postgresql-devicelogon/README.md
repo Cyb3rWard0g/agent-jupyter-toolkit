@@ -46,16 +46,19 @@ The Jupyter image uses the toolkit's shared Dockerfile and the Jupyter runtime
 versions in `uv.lock`.
 
 ```bash
-# 1. Copy env and adjust if needed
-cp .env.example .env
+# Create a private .env once and keep it for the lifetime of this database volume.
+if [ ! -f .env ]; then
+  (umask 077 && sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env)
+fi
 
-# 2. Start PostgreSQL + Jupyter (first boot creates table + loads CSV)
+# Start PostgreSQL + Jupyter (first boot creates table + loads CSV)
 docker compose up --build
 
-# 3. Open JupyterLab (in another terminal, or wait for the "ready" log)
-open http://localhost:8888?token=mcp-dev-token
+# Open JupyterLab (in another terminal, or wait for the "ready" log)
+docker compose exec jupyter jupyter server list
+# Use the listed token at http://localhost:8888.
 
-# 4. Stop everything (Ctrl+C in the terminal running compose)
+# Stop everything (Ctrl+C in the terminal running compose)
 ```
 
 > **How it works:** The `data/` folder is bind-mounted into the Postgres
@@ -92,14 +95,15 @@ for bulk loading.
 ## Using with MCP Jupyter Notebook server
 
 Point the MCP server at this demo's Jupyter + PostgreSQL by setting these
-env vars in `.vscode/mcp.json`:
+environment variables in `.vscode/mcp.json`. Start VS Code with `JUPYTER_TOKEN`
+set to the token shown by `docker compose exec jupyter jupyter server list`.
 
 ```jsonc
 {
   "MCP_JUPYTER_SESSION_MODE": "server",
   "MCP_JUPYTER_NOTEBOOK_PATH": "agent_notebook_demo.ipynb",
   "MCP_JUPYTER_BASE_URL": "http://localhost:8888",
-  "MCP_JUPYTER_TOKEN": "mcp-dev-token",
+  "MCP_JUPYTER_TOKEN": "${env:JUPYTER_TOKEN}",
   "MCP_JUPYTER_ENABLE_TOOLS": "postgresql"
 }
 ```
@@ -153,7 +157,7 @@ IPs, and whether any of that activity looks anomalous. Look for outliers,
 unusual access times, repeated failed logons, or public IPs connecting to
 internal hosts.
 
-> **Objective:** Investigate Remote Desktop Protocol (RDP) activity across the
+> Analyze Remote Desktop Protocol (RDP) activity across the
 > environment. Identify which endpoints were accessed externally, surface any
 > suspicious patterns, and determine the source IPs involved.
 >
