@@ -48,6 +48,7 @@ WebSocket traffic.
 | `headers` | `dict \| None` | `None` | Extra HTTP headers (cookies, XSRF, etc.) |
 | `kernel_name` | `str` | `"python3"` | Kernel to create on the server |
 | `notebook_path` | `str \| None` | `None` | Bind kernel to a specific notebook via Sessions API |
+| `kernel_allocation` | `str` | `"reserved"` | Use `"session"` with `notebook_path` to let the server allocate and retain the kernel. See [kernel sessions](kernel-sessions.md). |
 | `request_timeout` | `float` | `30.0` | Timeout for server control requests |
 | `startup_timeout` | `float` | `60.0` | Deadline for initial connection and restart readiness |
 | `max_message_bytes` | `int` | `75497472` | Maximum incoming WebSocket message size (72 MiB) |
@@ -65,7 +66,8 @@ directly. The `create_kernel` factory forwards these settings for you.
 ### Example
 
 ```python
-from agent_jupyter_toolkit.kernel import create_session, SessionConfig, ServerConfig
+import os
+from agent_jupyter_toolkit.kernel import SessionConfig, ServerConfig
 
 # Local with custom kernel
 config = SessionConfig(mode="local", kernel_name="julia-1.9")
@@ -74,9 +76,8 @@ config = SessionConfig(mode="local", kernel_name="julia-1.9")
 config = SessionConfig(
     mode="server",
     server=ServerConfig(
-        base_url="https://hub.example.com/user/alex",
-        token="abc123",
-        headers={"Cookie": "session=xyz"},
+        base_url=os.environ["JUPYTER_BASE_URL"],
+        token=os.environ["JUPYTER_TOKEN"],
         kernel_name="python3",
         notebook_path="project/analysis.ipynb",
     ),

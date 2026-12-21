@@ -97,6 +97,20 @@ def test_unknown_collaboration_mode_is_rejected(monkeypatch):
         process_config(_config_args())
 
 
+def test_kernel_allocation_requires_explicit_server_opt_in(monkeypatch):
+    monkeypatch.delenv("MCP_JUPYTER_KERNEL_ALLOCATION", raising=False)
+    assert process_config(_config_args(mode="server"))["kernel_allocation"] == "reserved"
+    monkeypatch.setenv("MCP_JUPYTER_KERNEL_ALLOCATION", "session")
+    assert process_config(_config_args(mode="server"))["kernel_allocation"] == "session"
+    args = _config_args(mode="server", kernel_allocation="reserved")
+    assert process_config(args)["kernel_allocation"] == "reserved"
+    with pytest.raises(ValueError, match="kernel_allocation.*server mode"):
+        process_config(_config_args(mode="local"))
+    monkeypatch.setenv("MCP_JUPYTER_KERNEL_ALLOCATION", "fallback")
+    with pytest.raises(ValueError, match="kernel_allocation"):
+        process_config(_config_args(mode="server"))
+
+
 def test_transport_encryption_config_precedence(monkeypatch):
     monkeypatch.delenv("MCP_JUPYTER_TRANSPORT_ENCRYPTION", raising=False)
     assert process_config(_config_args(mode="local"))["transport_encryption"] == "disabled"

@@ -70,7 +70,7 @@ mcp-jupyter-notebook --mode local --kernel-name python3
 mcp-jupyter-notebook --mode local --transport-encryption required
 
 # Connect to a remote Jupyter server
-mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token my-token
+mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token "$JUPYTER_TOKEN"
 ```
 
 ### Enable PostgreSQL tools
@@ -81,7 +81,7 @@ Enable them with an env var or CLI flag:
 ```bash
 # Env var
 export MCP_JUPYTER_ENABLE_TOOLS=postgresql
-mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token my-token
+mcp-jupyter-notebook --mode server --base-url http://localhost:8888 --token "$JUPYTER_TOKEN"
 
 # Or CLI flag
 mcp-jupyter-notebook --mode server --enable-tools postgresql ...
@@ -95,8 +95,13 @@ A Docker Compose quickstart with Postgres is available:
 
 ```bash
 cd packages/mcp-jupyter-notebook/quickstarts
-docker compose --profile postgres up -d
-# Jupyter at http://localhost:8888 (token: mcp-dev-token)
+# Create a private .env once and keep it for the lifetime of this database volume.
+if [ ! -f .env ]; then
+  (umask 077 && sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env)
+fi
+docker compose --profile postgres up -d --build
+docker compose exec jupyter jupyter server list
+# Use the listed token at http://localhost:8888
 # Postgres seeded with a demo_users table
 ```
 
@@ -130,9 +135,9 @@ requires explicit `allow_partial=true`. Timeouts/disconnects may leave an unknow
 outcome: inspect the retained result before deciding to rerun. This tool does not
 automatically retry the notebook query. Azure SDK transport retries are separate.
 
-The runtime's Azure identity is usable by all code in its kernel. These tools do
-not enforce an external application's plan allowlist or investigation authority.
-Use runtime identity/RBAC and deployment isolation appropriate to that application.
+All code in a kernel can use its Azure identity. The calling application must
+validate allowed queries and permissions. Limit data access with Azure roles
+and isolate runtimes that need different permissions.
 See [the tool reference](docs/mcp-server/azure-monitor.md).
 
 ## Development

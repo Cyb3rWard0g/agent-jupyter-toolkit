@@ -29,12 +29,16 @@ A [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server that g
 
 ```sh
 # With Docker (recommended — includes jupyter-collaboration)
-cd quickstarts && docker compose up -d --build
+cd packages/mcp-jupyter-notebook/quickstarts
+docker compose up -d --build
+docker compose exec jupyter jupyter server list
 
 # Or locally
 pip install jupyterlab ipykernel jupyter-collaboration
-jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
+jupyter lab --port 8888
 ```
+
+Use the token printed by Jupyter when the editor prompts you.
 
 ### 2. Configure your editor
 
@@ -42,15 +46,18 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
 
 ```json
 {
+  "inputs": [
+    {"id": "jupyterToken", "type": "promptString", "description": "Jupyter token", "password": true}
+  ],
   "servers": {
     "jupyter": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "--directory", "${workspaceFolder}", "mcp-jupyter-notebook"],
+      "args": ["run", "--directory", "${workspaceFolder}/packages/mcp-jupyter-notebook", "mcp-jupyter-notebook"],
       "env": {
         "MCP_JUPYTER_SESSION_MODE": "server",
         "MCP_JUPYTER_BASE_URL": "http://localhost:8888",
-        "MCP_JUPYTER_TOKEN": "mcp-dev-token",
+        "MCP_JUPYTER_TOKEN": "${input:jupyterToken}",
         "MCP_JUPYTER_NOTEBOOK_PATH": "agent_demo.ipynb"
       }
     }
@@ -58,7 +65,7 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
 }
 ```
 
-> See the [quickstart guide](quickstarts/README.md) for Cursor, Claude Desktop, and published (`uvx`) vs local dev configs.
+> The [quickstart guide](quickstarts/README.md) covers the published package and local development.
 
 #### Optional: enable PostgreSQL tools
 
@@ -67,7 +74,7 @@ To add database helper tools, set either:
 - `MCP_JUPYTER_ENABLE_TOOLS=postgresql` (env var), or
 - `--enable-tools postgresql` (CLI flag)
 
-In **server mode**, the kernel runs on the Jupyter server, so database env vars (like `PG_DSN`) must be set in the **Jupyter server environment** (see `quickstarts/docker-compose.yml` with `docker compose --profile postgres`).
+In **server mode**, the kernel runs on the Jupyter server, so database env vars (like `PG_DSN`) must be set in the **Jupyter server environment** (see the [PostgreSQL quickstart](quickstarts/README.md#exercise-optional-postgresql-tools)).
 
 Note: enabling tools only controls **tool registration**. Your PostgreSQL service must still be running and ready to accept connections (the quickstart Compose profile includes a healthcheck).
 
@@ -190,9 +197,9 @@ uvx mcp-jupyter-notebook
 uv pip install "mcp-jupyter-notebook[dataframe]"
 
 # From source
-git clone https://github.com/Cyb3rWard0g/mcp-jupyter-notebook.git
-cd mcp-jupyter-notebook
-uv pip install -e ".[dev]"
+git clone https://github.com/Cyb3rWard0g/agent-jupyter-toolkit.git
+cd agent-jupyter-toolkit
+uv sync --locked --all-packages --all-extras
 ```
 
 ---
@@ -209,6 +216,7 @@ All settings can be passed as **CLI arguments** or **environment variables**. CL
 | `MCP_JUPYTER_NOTEBOOK_CWD` | `--notebook-cwd` | Launch local kernels in the notebook directory | `false` |
 | `MCP_JUPYTER_MAX_MESSAGE_BYTES` | `--max-message-bytes` | WebSocket limit per incoming message | `75497472` |
 | `MCP_JUPYTER_KERNEL_NAME` | `--kernel-name` | Kernel spec name | `python3` |
+| `MCP_JUPYTER_KERNEL_ALLOCATION` | `--kernel-allocation` | Choose `session` for server-managed notebook kernels | `reserved` |
 | `MCP_JUPYTER_TRANSPORT_ENCRYPTION` | `--transport-encryption` | Local kernel CurveZMQ policy (`disabled`, `auto`, or `required`) | `disabled` |
 | `MCP_JUPYTER_NOTEBOOK_PATH` | `--notebook-path` | Notebook file path (`.ipynb`) | auto-generated |
 | `MCP_JUPYTER_TRANSPORT` | `--transport` | `stdio`, `sse`, `streamable-http` | `stdio` |
@@ -245,16 +253,16 @@ src/mcp_jupyter_notebook/
 ## Development
 
 ```sh
-git clone https://github.com/Cyb3rWard0g/mcp-jupyter-notebook.git
-cd mcp-jupyter-notebook
-uv pip install -e ".[dev]"
+git clone https://github.com/Cyb3rWard0g/agent-jupyter-toolkit.git
+cd agent-jupyter-toolkit
+uv sync --locked --all-packages --all-extras
 
 # Run tests
-uv run pytest
+uv run --locked --all-packages --all-extras pytest packages/mcp-jupyter-notebook/tests
 
 # Lint
-uv run ruff check src/ tests/
-uv run ruff format src/ tests/
+uv run ruff check packages/
+uv run ruff format --check packages/
 ```
 
 See [docs/architecture.md](../../docs/architecture.md) for internals and [CONTRIBUTING.md](../../CONTRIBUTING.md) for the release process.

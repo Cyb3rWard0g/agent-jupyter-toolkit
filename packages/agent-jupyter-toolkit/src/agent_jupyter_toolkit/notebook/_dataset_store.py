@@ -67,11 +67,12 @@ class DatasetCapture:
         if self.path.is_file():
             from pyarrow.parquet import read_metadata
 
-            footer = read_metadata(self.path).metadata or {}
-            if _FOOTER_KEY not in footer:
-                raise CaptureError("invalid_dataset")
-            state = json.loads(footer[_FOOTER_KEY])
-            return state["plan"], state["digests"]
+            try:
+                footer = read_metadata(self.path).metadata or {}
+                state = json.loads(footer[_FOOTER_KEY])
+                return state["plan"], state["digests"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise CaptureError("invalid_dataset") from exc
         if self.plan_path.is_file():
             return json.loads(self.plan_path.read_bytes()), None
         raise CaptureError("dataset_not_found")
@@ -124,7 +125,7 @@ class DatasetCapture:
             with _atomic_file(batch) as temporary:
                 temporary.write_bytes(payload)
 
-    def commit(self, batch_count: int) -> tuple[dict[str, Any], bool]:
+    def commit(self, batch_count: int) -> tuple[dict[str, Any], bool, str]:
         from pyarrow.parquet import read_schema
 
         if not 0 <= batch_count <= MAX_BATCHES:
@@ -138,7 +139,9 @@ class DatasetCapture:
             if self.pending.is_dir():
                 shutil.rmtree(self.pending)
             schema_metadata = read_schema(self.path).metadata or {}
-            return plan, _PANDAS_ATTRS in schema_metadata
+            with self.path.open("rb") as snapshot:
+                digest = hashlib.file_digest(snapshot, "sha256").hexdigest()
+            return plan, _PANDAS_ATTRS in schema_metadata, digest
 
     def _publish(self, plan: dict[str, Any], batch_count: int) -> None:
         import pyarrow as pa

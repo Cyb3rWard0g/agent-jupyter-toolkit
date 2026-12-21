@@ -156,8 +156,8 @@ async def test_table_import_replays_and_rejects_conflicts(tmp_path):
         args = {
             "notebook_path": path,
             "operation_id": "operation-1",
-            "name": "alerts",
-            "columns": ["event", "number"],
+            "name": "products",
+            "columns": ["label", "quantity"],
             "rows": [[marker, 2]],
             "metadata": {"query_row_limit": 10},
         }
@@ -170,7 +170,7 @@ async def test_table_import_replays_and_rejects_conflicts(tmp_path):
             == retry
             == {
                 "ok": True,
-                "table": "alerts",
+                "table": "products",
                 "operation_id": "operation-1",
                 "row_count": 1,
                 "column_count": 2,
@@ -186,10 +186,24 @@ async def test_table_import_replays_and_rejects_conflicts(tmp_path):
             "error_code"
         ] == "invalid_table_shape"
         result = await workspace.get(path).kernel.execute(
-            "print(repr(alerts.iloc[0, 0]), alerts.attrs['notebook_import']['query_row_limit'])"
+            "print(repr(products.iloc[0, 0]), products.attrs['notebook_import']['query_row_limit'])"
         )
         assert result.stdout.strip() == f"{marker!r} 10"
-        await workspace.get(path).kernel.execute("del alerts")
+        kernel = workspace.get(path).kernel
+        await kernel.execute("products.attrs['note'] = 'keep'")
+        assert await actions.invoke("import_table", args) == first
+        await kernel.execute("products.attrs['notebook_import']['query_row_limit'] = 1")
+        assert (await actions.invoke("import_table", args))["error_code"] == "table_unavailable"
+        await kernel.execute("products.attrs['notebook_import']['query_row_limit'] = 10")
+        assert await actions.invoke("import_table", args) == first
+        await kernel.execute("products.iloc[0, 1] = 7")
+        assert (await actions.invoke("import_table", args))["error_code"] == "table_unavailable"
+        result = await kernel.execute("print(products.iloc[0, 1], products.attrs['note'])")
+        assert result.stdout.strip() == "7 keep"
+        await kernel.execute("products.drop(index=0, inplace=True)")
+        assert (await actions.invoke("import_table", args))["error_code"] == "table_unavailable"
+        assert (await kernel.execute("print(len(products))")).stdout.strip() == "0"
+        await workspace.get(path).kernel.execute("del products")
         assert (await actions.invoke("import_table", args))["error_code"] == "table_unavailable"
         assert marker not in (tmp_path / "imports.ipynb").read_text()
 

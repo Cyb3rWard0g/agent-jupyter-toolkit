@@ -62,13 +62,13 @@ class Session:
         """Release this client's resources and stop kernels it owns.
 
         An attached local kernel or existing remote notebook session is borrowed,
-        so normal shutdown only detaches from it. Use :meth:`shutdown_kernel` when
-        the caller explicitly intends to terminate a borrowed kernel.
+        so normal shutdown only detaches from it. Server-managed notebook kernels
+        also survive explicit shutdown.
         """
         await self._transport.shutdown()
 
     async def shutdown_kernel(self) -> None:
-        """Explicitly terminate the kernel, including one attached from elsewhere."""
+        """Terminate even a borrowed kernel, except with server-managed session allocation."""
         await self._transport.shutdown_kernel()
 
     async def is_alive(self) -> bool:

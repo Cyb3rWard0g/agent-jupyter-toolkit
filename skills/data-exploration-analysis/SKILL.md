@@ -1,6 +1,6 @@
 ---
 name: data-exploration-analysis
-description: Perform structured data exploration and analysis using notebook execution. Use this skill when working with datasets retrieved from databases, data lakes, or files and you need to understand their structure, investigate patterns, and produce defensible analytical findings. The objective is to progressively explore the data, validate assumptions, apply analysis techniques, and communicate findings through code, visualizations, and markdown explanations.
+description: Perform structured data exploration and analysis using notebook execution. Use this skill when working with datasets retrieved from databases, data lakes, or files and you need to understand their structure, identify patterns, and produce defensible analytical findings. The objective is to progressively explore the data, validate assumptions, apply analysis techniques, and communicate findings through code, visualizations, and markdown explanations.
 metadata:
   short-description: Structured data exploration and analysis workflow
 ---
@@ -64,7 +64,7 @@ This step is complete when the analyst understands the major characteristics of 
 
 ---
 
-### Step 4: Investigate patterns and hypotheses
+### Step 4: Explore patterns and test hypotheses
 
 Once the data is understood, begin targeted analysis.
 
@@ -97,7 +97,7 @@ Summarize the analytical findings.
 
 - Explain the analytical steps performed.
 - Describe the patterns observed in the data.
-- Connect observations to the original investigation objective.
+- Relate each observation to the original question.
 - Clearly state any assumptions or uncertainties.
 
 The final output must include both code-based evidence and written explanation.

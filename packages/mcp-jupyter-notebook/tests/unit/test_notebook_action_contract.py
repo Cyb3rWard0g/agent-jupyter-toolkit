@@ -2,6 +2,8 @@
 
 import inspect
 
+from pydantic.json_schema import GenerateJsonSchema
+
 from agent_jupyter_toolkit.actions import NotebookActions
 from mcp_jupyter_notebook._mcp import FastMCP
 from mcp_jupyter_notebook.tools import register_notebook_tools
@@ -10,6 +12,7 @@ from mcp_jupyter_notebook.tools import register_notebook_tools
 def test_selected_tools_preserve_action_descriptions_parameters_and_defaults():
     server = FastMCP("action-contract")
     register_notebook_tools(server)
+    titles = GenerateJsonSchema()
     for definition in NotebookActions.definitions():
         tool = server._tool_manager._tools[f"notebook_{definition.name}"]
         method = getattr(NotebookActions, definition.name)
@@ -25,7 +28,14 @@ def test_selected_tools_preserve_action_descriptions_parameters_and_defaults():
             if name != "ctx"
         }
         assert shared == wrapped, definition.name
-        # MCP accepts its normal coercions; the direct action dispatcher is strict.
-        # Properties/defaults/required fields remain one public callable contract.
-        assert tool.parameters["properties"] == definition.input_schema["properties"]
+        actual = tool.parameters["properties"]
+        expected = definition.input_schema["properties"]
+        assert actual.keys() == expected.keys(), definition.name
+        for name, schema in expected.items():
+            parameter = actual[name]
+            # Some MCP versions omit titles generated from field names. Keep
+            # explicit titles, constraints and defaults in the comparison.
+            if "title" in schema and "title" not in parameter:
+                parameter = {**parameter, "title": titles.get_title_from_name(name)}
+            assert parameter == schema, (definition.name, name)
         assert tool.parameters.get("required", []) == definition.input_schema.get("required", [])

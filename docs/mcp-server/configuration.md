@@ -16,7 +16,7 @@ Connects to an existing Jupyter server over HTTP. The server must be running and
 mcp-jupyter-notebook \
   --mode server \
   --base-url http://localhost:8888 \
-  --token my-token \
+  --token "$JUPYTER_TOKEN" \
   --notebook-path analysis.ipynb \
   --collaboration-mode preferred
 ```
@@ -69,6 +69,7 @@ All configuration can be set via environment variables. This is the recommended 
 | `MCP_JUPYTER_NOTEBOOK_CWD` | Start local kernels in the notebook directory | `false` |
 | `MCP_JUPYTER_MAX_MESSAGE_BYTES` | Maximum bytes per incoming kernel or collaboration WebSocket message | `75497472` |
 | `MCP_JUPYTER_KERNEL_NAME` | Kernel spec name | `python3` |
+| `MCP_JUPYTER_KERNEL_ALLOCATION` | `reserved` or `session`. In server mode, `session` asks the Sessions API to allocate the kernel by name. The server retains ownership even on explicit shutdown. | `reserved` |
 | `MCP_JUPYTER_TRANSPORT_ENCRYPTION` | Local kernel CurveZMQ policy (`disabled`, `auto`, or `required`) | `disabled` |
 | `MCP_JUPYTER_NOTEBOOK_PATH` | Path for the notebook file (`.ipynb`). If omitted, a random name is generated (`mcp_<hash>.ipynb`) | auto-generated |
 | `MCP_JUPYTER_DATASET_ROOT` | Private persistent storage writable by the MCP server. Setting it enables the dataset tools | — |
@@ -96,6 +97,7 @@ mcp-jupyter-notebook [OPTIONS]
   --no-notebook-cwd       Override a true MCP_JUPYTER_NOTEBOOK_CWD
   --max-message-bytes N   WebSocket message limit in bytes (default 75497472)
   --kernel-name NAME      Kernel spec name (default: python3)
+  --kernel-allocation MODE  reserved (default) or session (server mode only)
   --transport-encryption  Local CurveZMQ policy: disabled | auto | required
   --notebook-path PATH    Notebook file path (.ipynb)
   --dataset-root PATH     Enable saved datasets with this private persistent directory
@@ -130,7 +132,7 @@ kernel environment and configure its `AZURE_LOGS_*` settings there. See
 In **server mode**, the kernel runs on the **Jupyter server**, not inside the MCP server process.
 That means database environment variables (like `PG_DSN`) must be configured in the **Jupyter server/container environment** so kernels inherit them.
 
-Use the Docker Compose quickstart in `packages/mcp-jupyter-notebook/quickstarts/docker-compose.yml` with `docker compose --profile postgres` to get a working Postgres + Jupyter setup.
+Follow the [PostgreSQL quickstart](../../packages/mcp-jupyter-notebook/quickstarts/README.md#exercise-optional-postgresql-tools) to set the database password and start both services.
 
 ---
 
@@ -229,10 +231,10 @@ mode takes precedence.
 
 ## Extra Headers
 
-Some Jupyter deployments (e.g. JupyterHub, enterprise proxies) require additional HTTP headers such as XSRF tokens or cookies. Pass them as a JSON object:
+Some Jupyter deployments (e.g. JupyterHub, enterprise proxies) require additional HTTP headers such as XSRF tokens or cookies. Set `JUPYTER_HEADERS_FILE` to the path of a private file containing a JSON object of header names and values.
 
 ```sh
-export MCP_JUPYTER_HEADERS_JSON='{"X-XSRFToken": "abc123", "Cookie": "session=xyz"}'
+export MCP_JUPYTER_HEADERS_JSON="$(cat "$JUPYTER_HEADERS_FILE")"
 mcp-jupyter-notebook
 ```
 
@@ -241,7 +243,7 @@ Or in your editor's MCP config:
 ```json
 {
   "env": {
-    "MCP_JUPYTER_HEADERS_JSON": "{\"X-XSRFToken\": \"abc123\"}"
+    "MCP_JUPYTER_HEADERS_JSON": "${env:MCP_JUPYTER_HEADERS_JSON}"
   }
 }
 ```

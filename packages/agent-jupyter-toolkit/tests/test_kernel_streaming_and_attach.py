@@ -422,8 +422,8 @@ async def test_local_control_request_does_not_wait_for_shell_request_lock():
 async def test_new_server_notebook_session_has_a_name_for_jupyterlab():
     transport = ServerTransport(ServerConfig(base_url="http://unused"))
     model = {
-        "path": "shared/investigation.ipynb",
-        "name": "investigation.ipynb",
+        "path": "shared/example.ipynb",
+        "name": "example.ipynb",
         "type": "notebook",
         "kernel": {"name": "python3", "id": "kernel-1"},
     }
@@ -436,12 +436,83 @@ async def test_new_server_notebook_session_has_a_name_for_jupyterlab():
     post.assert_called_once_with(
         "http://unused/api/sessions",
         json={
-            "path": "shared/investigation.ipynb",
-            "name": "investigation.ipynb",
+            "path": "shared/example.ipynb",
+            "name": "example.ipynb",
             "type": "notebook",
             "kernel": {"id": "kernel-1"},
         },
     )
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+async def test_session_allocation_never_reserves_or_deletes_a_kernel(monkeypatch, existing, force):
+    path = "shared/test.ipynb"
+    transport = ServerTransport(
+        ServerConfig(
+            base_url="http://unused",
+            notebook_path=path,
+            kernel_name="custom",
+            kernel_allocation="session",
+        )
+    )
+    model = {"id": "s", "path": path, "kernel": {"id": "k", "name": "custom"}}
+    http = MagicMock()
+    http.get.return_value.__aenter__.return_value = SimpleNamespace(
+        raise_for_status=Mock(), json=AsyncMock(return_value=[model] if existing else [])
+    )
+    http.post.return_value.__aenter__.return_value = SimpleNamespace(
+        status=201, raise_for_status=Mock(), json=AsyncMock(return_value=model)
+    )
+    http.close = AsyncMock()
+    http.ws_connect = AsyncMock(return_value=SimpleNamespace(closed=False, close=AsyncMock()))
+    transport._session = http
+    monkeypatch.setattr(transport, "_start_pump", Mock())
+    await transport.start()
+    assert transport.kernel_id == "k" and transport.server_session_id == "s"
+    assert not transport.owns_session and not transport.owns_kernel
+    if existing:
+        http.post.assert_not_called()
+    else:
+        http.post.assert_called_once_with(
+            "http://unused/api/sessions",
+            json={
+                "path": path,
+                "name": "test.ipynb",
+                "type": "notebook",
+                "kernel": {"name": "custom"},
+            },
+        )
+    if force:
+        await transport.shutdown_kernel()
+    else:
+        await transport.shutdown()
+    http.delete.assert_not_called()
+    http.close.assert_awaited_once()
+
+
+async def test_session_allocation_rejects_failed_creation_without_fallback(monkeypatch):
+    with pytest.raises(ValueError, match="notebook_path"):
+        ServerConfig(base_url="http://unused", kernel_allocation="session")
+    transport = ServerTransport(
+        ServerConfig(
+            base_url="http://unused", notebook_path="test.ipynb", kernel_allocation="session"
+        )
+    )
+    http = MagicMock()
+    http.close = AsyncMock()
+    transport._session = http
+    monkeypatch.setattr(transport, "_get_session_for_path", AsyncMock(return_value=None))
+    http.post.return_value.__aenter__.return_value = SimpleNamespace(
+        raise_for_status=Mock(side_effect=RuntimeError("409 conflict"))
+    )
+    with pytest.raises(RuntimeError, match="409 conflict"):
+        await transport.start()
+    assert http.post.call_count == 1
+    assert http.post.call_args.args[0] == "http://unused/api/sessions"
+    http.delete.assert_not_called()
+    http.close.assert_awaited_once()
+    assert not transport.owns_session and not transport.owns_kernel
 
 
 async def test_server_routes_control_reply_while_execution_lock_is_held():

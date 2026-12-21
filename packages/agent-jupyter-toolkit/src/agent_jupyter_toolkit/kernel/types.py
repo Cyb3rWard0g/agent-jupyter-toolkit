@@ -7,12 +7,22 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict, get_args
 
 # Type Aliases
 OutputCallback = Callable[[list[dict[str, Any]], int | None], Awaitable[None]]
 DEFAULT_MAX_MESSAGE_BYTES = 72 * 1024 * 1024
 TRANSPORT_ENCRYPTION_MODES = ("disabled", "auto", "required")
+KernelAllocation = Literal["reserved", "session"]
+DEFAULT_KERNEL_ALLOCATION: KernelAllocation = "reserved"
+KERNEL_ALLOCATION_MODES = get_args(KernelAllocation)
+
+
+def validate_kernel_allocation(value: str, *, server: bool) -> None:
+    if value not in KERNEL_ALLOCATION_MODES:
+        raise ValueError("kernel_allocation must be 'reserved' or 'session'")
+    if value == "session" and not server:
+        raise ValueError("kernel_allocation='session' requires server mode")
 
 
 def validate_transport_encryption(policy: str, *, local: bool = True) -> None:
@@ -65,6 +75,7 @@ class ServerConfig:
         headers: Extra headers (e.g., {"Cookie":"...", "X-XSRFToken":"..."}).
         kernel_name: Kernel to create when launching a new session.
         notebook_path: If set, bind to a specific notebook via the Sessions API.
+        kernel_allocation: Reserve a kernel or let the notebook server manage its lifetime.
     """
 
     base_url: str
@@ -78,8 +89,12 @@ class ServerConfig:
     output_callback_timeout: float | None = 30.0
 
     max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
+    kernel_allocation: KernelAllocation = DEFAULT_KERNEL_ALLOCATION
 
     def __post_init__(self) -> None:
+        validate_kernel_allocation(self.kernel_allocation, server=True)
+        if self.kernel_allocation == "session" and not self.notebook_path:
+            raise ValueError("kernel_allocation='session' requires a notebook_path")
         if self.max_message_bytes <= 0:
             raise ValueError("max_message_bytes must be positive")
 

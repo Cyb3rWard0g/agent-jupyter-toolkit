@@ -23,7 +23,9 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from agent_jupyter_toolkit.kernel.types import (
+    DEFAULT_KERNEL_ALLOCATION,
     DEFAULT_MAX_MESSAGE_BYTES,
+    validate_kernel_allocation,
     validate_transport_encryption,
 )
 from mcp_jupyter_notebook._mcp import FastMCP, run_http_server
@@ -117,6 +119,14 @@ def process_config(args: Any) -> dict[str, Any]:
         if args.kernel_name is not None
         else os.getenv("MCP_JUPYTER_KERNEL_NAME", "python3")
     )
+
+    allocation = getattr(args, "kernel_allocation", None)
+    if allocation is None:
+        allocation = (
+            os.getenv("MCP_JUPYTER_KERNEL_ALLOCATION", DEFAULT_KERNEL_ALLOCATION).strip().lower()
+        )
+    validate_kernel_allocation(allocation, server=cfg["mode"] == "server")
+    cfg["kernel_allocation"] = allocation
 
     encryption = getattr(args, "transport_encryption", None)
     if encryption is None:

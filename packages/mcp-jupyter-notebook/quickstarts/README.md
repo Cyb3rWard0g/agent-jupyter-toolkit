@@ -41,7 +41,7 @@ Create `.vscode/mcp.json` in your project root:
 
 **From local clone** (development — run unreleased code from the repo):
 
-Use this when you've cloned the [agent-jupyter-toolkit](https://github.com/sdan/agent-jupyter-toolkit) repo and want to run the latest source. `uv run --directory` tells uv to resolve the package from your local checkout instead of PyPI.
+Use this when you've cloned the [agent-jupyter-toolkit](https://github.com/Cyb3rWard0g/agent-jupyter-toolkit) repo and want to run the latest source. `uv run --directory` tells uv to resolve the package from your local checkout instead of PyPI.
 
 ```jsonc
 {
@@ -104,16 +104,20 @@ The notebook lives on a Jupyter server. Edits sync to JupyterLab in real-time vi
 ```bash
 cd packages/mcp-jupyter-notebook/quickstarts
 docker compose up -d --build
+docker compose exec jupyter jupyter server list
 ```
 
-Opens JupyterLab at **http://localhost:8888** (token: `mcp-dev-token`).
+Open **http://localhost:8888** with the listed token.
 The image installs its Jupyter runtime from the repository's `uv.lock`, using
 the same versions as the server integration tests.
 
 > Want PostgreSQL too? Use the same Compose file with the `postgres` profile:
 >
 > ```bash
-> cp .env.example .env
+> # Create a private .env once and keep it for the lifetime of this database volume.
+> if [ ! -f .env ]; then
+>   (umask 077 && sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 24)/" .env.example > .env)
+> fi
 > docker compose --profile postgres up -d --build
 > ```
 
@@ -121,10 +125,12 @@ the same versions as the server integration tests.
 
 ```bash
 pip install jupyterlab ipykernel jupyter-collaboration
-jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
+jupyter lab --port 8888
 ```
 
 ### 2. Add the MCP server
+
+Enter the token displayed by Jupyter when VS Code prompts you. If the server regenerates its token, use the new value.
 
 `.vscode/mcp.json`:
 
@@ -132,6 +138,9 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
 
 ```jsonc
 {
+  "inputs": [
+    {"id": "jupyterToken", "type": "promptString", "description": "Jupyter token", "password": true}
+  ],
   "servers": {
     "mcp-jupyter-notebook": {
       "type": "stdio",
@@ -140,7 +149,7 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
       "env": {
         "MCP_JUPYTER_SESSION_MODE": "server",
         "MCP_JUPYTER_BASE_URL": "http://localhost:8888",
-        "MCP_JUPYTER_TOKEN": "mcp-dev-token",
+        "MCP_JUPYTER_TOKEN": "${input:jupyterToken}",
         "MCP_JUPYTER_NOTEBOOK_PATH": "agent_notebook_demo.ipynb"
       }
     }
@@ -152,6 +161,9 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
 
 ```jsonc
 {
+  "inputs": [
+    {"id": "jupyterToken", "type": "promptString", "description": "Jupyter token", "password": true}
+  ],
   "servers": {
     "mcp-jupyter-notebook": {
       "type": "stdio",
@@ -164,7 +176,7 @@ jupyter lab --port 8888 --IdentityProvider.token=mcp-dev-token
       "env": {
         "MCP_JUPYTER_SESSION_MODE": "server",
         "MCP_JUPYTER_BASE_URL": "http://localhost:8888",
-        "MCP_JUPYTER_TOKEN": "mcp-dev-token",
+        "MCP_JUPYTER_TOKEN": "${input:jupyterToken}",
         "MCP_JUPYTER_NOTEBOOK_PATH": "agent_notebook_demo.ipynb"
       }
     }
@@ -198,7 +210,8 @@ These prompts are useful for validating multi-step edits while watching JupyterL
 ### Exercise (Optional): PostgreSQL tools
 
 Prereqs:
-- Start Jupyter + Postgres: `cp .env.example .env` then `docker compose --profile postgres up -d --build`
+- Copy `.env.example` to `.env` on first use. Set `POSTGRES_PASSWORD` to the output of `openssl rand -hex 24` and keep it for the lifetime of the database volume.
+- Run `docker compose --profile postgres up -d --build`.
 - Wait for Postgres to be **healthy** (Compose includes a healthcheck). Quick check:
 
   ```bash
@@ -229,14 +242,7 @@ docker compose down -v
 
 ## Switching Between Dev & PyPI
 
-The `.vscode/mcp.json` in this repo is pre-configured with **both options** as comments. To switch:
-
-| Want to use… | Do this |
-|---|---|
-| **Dev (local clone)** | Keep Option A active (default). Uses `uv run --directory` to run from source. |
-| **PyPI release** | Comment out Option A, uncomment Option B. Uses `uvx` to pull from PyPI. |
-
-To switch between **local** and **server** mode within the same option, swap the env vars as shown in the comments inside [.vscode/mcp.json](../../.vscode/mcp.json).
+Use the `uv run --directory` example above for a local clone or the `uvx` example for the published package. Set `MCP_JUPYTER_SESSION_MODE` to `local` or `server` in your editor configuration.
 
 ---
 
@@ -249,6 +255,7 @@ To switch between **local** and **server** mode within the same option, swap the
 | `MCP_JUPYTER_BASE_URL` | — | Jupyter server URL (server mode only) |
 | `MCP_JUPYTER_TOKEN` | — | Jupyter auth token (server mode only) |
 | `MCP_JUPYTER_KERNEL_NAME` | `python3` | Kernel spec name |
+| `MCP_JUPYTER_KERNEL_ALLOCATION` | `reserved` | Choose `session` for server-managed notebook kernels |
 | `MCP_JUPYTER_TRANSPORT` | `stdio` | MCP transport: `stdio` or `streamable-http` |
 
 ### Optional: PostgreSQL tools
@@ -264,4 +271,4 @@ So database env vars (like `PG_DSN`) should be configured in the **Jupyter serve
 The easiest path is Docker Compose in this folder:
 
 - Jupyter only: `docker compose up -d --build`
-- Jupyter + Postgres: `docker compose --profile postgres up -d --build`
+- [Jupyter with PostgreSQL](#exercise-optional-postgresql-tools) requires a password in `.env`.

@@ -1,6 +1,6 @@
 # Data Analysis Techniques
 
-Use these techniques when exploring and investigating structured datasets.
+Use these techniques when analyzing structured datasets.
 
 ## 1. Row counting
 

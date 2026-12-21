@@ -483,10 +483,11 @@ async def create_notebook_via_contents_api(
 
     Example:
         # Create notebook before starting collaboration
+        import os
         created = await create_notebook_via_contents_api(
             "http://localhost:8888",
             "shared_analysis.ipynb",
-            token="abc123"
+            token=os.environ["JUPYTER_TOKEN"]
         )
         if created:
             print("Notebook created successfully")

@@ -8,7 +8,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..kernel.types import DEFAULT_MAX_MESSAGE_BYTES, validate_transport_encryption
+from ..kernel.types import (
+    DEFAULT_KERNEL_ALLOCATION,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    KernelAllocation,
+    validate_kernel_allocation,
+    validate_transport_encryption,
+)
 from ._workspace_files import create_workspace_file_backend, server_delete_path
 from .config import local_notebook_path
 from .datasets import NotebookDatasets
@@ -39,11 +45,13 @@ class NotebookWorkspaceConfig:
     kernel_dataset_root: str | None = None
     notebook_cwd: bool = False
     max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
+    kernel_allocation: KernelAllocation = DEFAULT_KERNEL_ALLOCATION
 
     def __post_init__(self) -> None:
         if self.mode not in {"local", "server"}:
             raise ValueError("Workspace mode must be 'local' or 'server'")
         validate_transport_encryption(self.transport_encryption, local=self.mode == "local")
+        validate_kernel_allocation(self.kernel_allocation, server=self.mode == "server")
         if self.notebook_cwd and self.mode != "local":
             raise ValueError("notebook_cwd requires a local workspace")
         if self.max_message_bytes <= 0:
@@ -530,6 +538,7 @@ class NotebookWorkspace:
                 headers=headers,
                 kernel_name=kernel_name,
                 notebook_path=notebook_path,
+                kernel_allocation=cfg.kernel_allocation,
                 max_message_bytes=cfg.max_message_bytes,
             )
             doc = create_notebook_transport(

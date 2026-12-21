@@ -3,8 +3,8 @@
 Enable with `--enable-tools azure-monitor` or
 `MCP_JUPYTER_ENABLE_TOOLS=azure-monitor`. The MCP server manages execution; Azure
 requests originate from the notebook kernel, using `agent-data-toolkit`'s optional
-Azure Monitor connector. Querying Logs does not provide Sentinel rule/incident
-management or establish security-event semantics.
+Azure Monitor connector. The tools support log queries only. They cannot
+change rules or manage other resources.
 
 ## Kernel setup
 
@@ -53,8 +53,8 @@ Optional query parameters:
 
 `max_rows` acts after Azure returns its response. It does not bound server scan
 volume, incoming network bytes or the native response retained by the connector.
-Use bounded KQL and the service's own limits as well. A successful response does
-not establish complete source ingestion or investigation coverage.
+Use bounded KQL and the service's own limits as well. Check source ingestion
+and time coverage separately, even when a query succeeds.
 
 `azure_monitor_close(notebook_path?, connection_name="logs", timeout=30)`
 closes/removes the client and keeps existing datasets and notebook cells.
